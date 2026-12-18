@@ -68,7 +68,6 @@ of the config changes them (see [config.example](config.example)).
 | Super+Up / Super+F | maximize / fullscreen |
 | Super+drag | move window (wobbly) |
 | Super+right-drag | resize window |
-| Ctrl+Alt+Left/Right | rotate the cube (add Shift to take the window along) |
 | Ctrl+Alt+drag | spin the cube by hand, release to snap |
 | Super+1..8 | go to workspace (Super+Shift+1..8 sends the window there) |
 | Super+Left/Right, Ctrl+Alt+Left/Right | previous/next workspace (add Shift to take the window) |
@@ -81,11 +80,12 @@ of the config changes them (see [config.example](config.example)).
 | Super+Esc | take shortcuts back from an app that inhibits them (VMs, remote desktops) |
 | 3-finger swipe left/right | turn the cube |
 | 4-finger swipe up / down | expo / scale (or close them) |
+| Super+Shift+R | reload the config |
+| Super+Shift+P | frame-time overlay (what each frame costs) |
+| Super+Shift+E or Ctrl+Alt+Backspace | quit |
 
 Title bars: drag to move, double-click to maximize, drag an edge or corner
 to resize, and the buttons minimize, maximize and close.
-| Super+Shift+R | reload the config |
-| Super+Shift+E or Ctrl+Alt+Backspace | quit |
 
 ## Settings
 
@@ -143,9 +143,37 @@ without effects.
 - Clipboard: data-device, primary selection, data-control (clipboard
   managers)
 
+## Performance
+
+wompiz only draws when something changes, and then only the part that
+changed: an idle desktop draws no frames, and typing in a terminal redraws
+a fraction of a percent of the screen. While an effect is moving, whole
+frames are drawn. A fullscreen game or video whose buffer fits the monitor
+is handed to the display as it is (direct scan-out), with nothing composited.
+The cube and expo draw their faces at half size while they move and sharp
+once they stop.
+
+Super+Shift+P shows what frames cost: CPU and GPU time, how much of the
+screen was redrawn, and how (full, partial, scan-out, cube, expo).
+`wompizctl stats` prints the same numbers.
+
+Measured at 3840x2160 with two large windows on each of four workspaces
+(GPU time per frame):
+
+| | Radeon RX 9070 XT | Radeon 610M (iGPU) |
+| --- | --- | --- |
+| desktop, full redraw | 0.19 ms | 5.7 ms |
+| cube turning | 0.40 ms | 9.8 ms |
+| cube held still | 0.92 ms | 22.5 ms |
+
+wompiz's own CPU time stays under 0.4 ms a frame.
+
+For variable refresh rate, set `adaptive_sync = yes` on a monitor, or
+`adaptive_sync = fullscreen` to turn it on only while a fullscreen window
+covers it.
+
 ## Not done yet
 
-- Damage tracking and direct scan-out: every frame is redrawn (Phase 3)
 - See [plan.md](plan.md) for the roadmap
 
 ## Tests
@@ -164,7 +192,10 @@ This runs two suites:
   keyboard and mouse, pointer lock, shortcut inhibiting, lock screen
   (including a crashing locker), idle, taskbar, workspaces, monitor rotation
   and scale, DPMS, hotplug, title bars, and a config file that is edited
-  while running (keys, a six-sided cube, wallpapers, colours). It needs a GPU render node and
+  while running (keys, a six-sided cube, wallpapers, colours). It also checks
+  that an idle desktop draws nothing, that partial redraws (on a rotated
+  HiDPI output too) match a full redraw pixel for pixel, direct scan-out,
+  the HUD, and half-size faces while expo moves. It needs a GPU render node and
   `grim`, and is skipped without them. Run some tests only with
   `python3 tests/headless_test.py build/wompiz build/tests/solid-client test_idle`.
 
@@ -192,9 +223,10 @@ works too (`echo "expo toggle" | socat - UNIX-CONNECT:$WOMPIZ_SOCK`).
 Commands: `expo on|off|toggle`, `scale on|off|toggle`, `workspace N`,
 `rotate left|right`, `zoom F`, `windows`, `state`, `outputs`,
 `move X Y TITLE`, `minimize TITLE`, `activate TITLE`, `warp X Y`,
-`reload`, `idle` (replies once animations finish), `quit`. The tests also
-use `output-add W H`, `output-remove NAME` and `cube ANGLE|release`. `src/ipc.c` documents the reply
-formats.
+`fullscreen TITLE`, `reload`, `hud on|off|toggle`, `stats`, `idle`
+(replies once animations finish), `quit`. The tests also use
+`output-add W H`, `output-remove NAME`, `cube ANGLE|release` and `damage`
+(redraw everything). `src/ipc.c` documents the reply formats.
 
 ## Layout
 

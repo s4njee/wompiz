@@ -177,24 +177,43 @@ Not covered by automated tests: GTK 3 apps through KDE server-decoration,
 and how the title bars look on HiDPI outputs (rendered at the highest
 output scale).
 
-## Phase 3: performance
+## Phase 3: performance ✅
 
-- [ ] Damage tracking with `wlr_damage_ring`. Redraw only damaged regions
-      in normal mode, and fall back to full redraws while any effect is
-      animating.
-- [ ] Direct scan-out for fullscreen windows when no effect is active
-      (`wlr_output_state_set_buffer` with the client buffer).
-- [ ] Adaptive sync (VRR) option.
-- [ ] Replace client-side vertex arrays with a streamed VBO, and cache
-      shader uniform locations per program. Measure first.
-- [ ] Render cube and expo faces at reduced resolution while moving, then
-      at full resolution when settled.
-- [ ] A frame-time HUD toggle (`Super+Shift+P`) to show the cost of each
-      effect.
+- [x] Damage tracking with `wlr_damage_ring`, per output, in buffer pixels
+      (scale and rotation included) and per swapchain buffer. A client
+      commit redraws only its surface damage, clipped with scissor
+      rectangles; anything moving, scaled or in an overview redraws the
+      whole output. Frame callbacks are answered without drawing when
+      nothing visible changed.
+- [x] Direct scan-out for a fullscreen window whose buffer matches the
+      output, when nothing is on top (no popups, subsurfaces, overlay
+      layers, X11 menus, closing windows, HUD) and no effect is running.
+      Falls back to compositing if the output's test commit refuses it.
+      `[general] direct_scanout = no` turns it off.
+- [x] Adaptive sync: `adaptive_sync = yes|no|fullscreen` per output;
+      `fullscreen` enables it in the same commit as the frame, only while a
+      fullscreen window covers the output.
+- [x] Measured instead of a streamed VBO: wompiz's CPU time is under
+      0.4 ms a frame at 4K in every mode, uniform locations were already
+      looked up once per program, and the cost is all GPU fill rate. A VBO
+      would not buy anything measurable, so client-side arrays stay.
+- [x] Cube and expo faces at half size while moving (`lowres_faces`),
+      full size 150 ms after they stop.
+- [x] Frame-time HUD (Super+Shift+P, `wompizctl hud`): fps, CPU and GPU
+      time (GL_EXT_disjoint_timer_query) with the cube/expo faces broken
+      out, share of the screen redrawn, frame kinds, a 120-frame graph.
+      `wompizctl stats` gives the same numbers.
 
-**Done when:** an idle desktop draws 0 frames per second, a fullscreen game
-scans out directly, and the cube holds the display's refresh rate at 4K on
-your GPU.
+**Done when:** an idle desktop draws 0 frames per second ✅ (tested), a
+fullscreen game scans out directly ✅ (vkcube: every frame scanned out, on
+the headless backend), and the cube holds the display's refresh rate at 4K
+✅ on the RX 9070 XT: 0.4 ms of GPU time per frame while turning, 0.9 ms
+held still. The integrated Radeon 610M needs 9.8 ms turning (60 Hz holds)
+but 22 ms held still at 4K.
+
+Not verified on real hardware yet: scan-out through the DRM backend (the
+kernel must accept the client's buffer format and modifier) and adaptive
+sync on a VRR monitor; both fall back safely when refused.
 
 ## Phase 4: more Compiz effects
 
@@ -274,7 +293,8 @@ schema, and the settings app picks it up without code changes.
   and budget a day per upgrade.
 - **Doing our own GL rendering** means we don't get the scene graph's
   damage tracking, direct scan-out or color management for free. Phase 3
-  has to rebuild the parts we need.
+  rebuilt damage tracking and direct scan-out; color management is still
+  missing.
 - **HDR and color management** (`color-management-v1`) are out of scope
   for now. Revisit after Phase 3.
 - **Mesh hit-testing accuracy:** inverting the Bézier patch can be fiddly.

@@ -1,6 +1,6 @@
 /*
- * Control socket: a tiny line protocol for scripting wompiz (used by the
- * tests, and the seed of a future wompizctl).
+ * Control socket: a tiny line protocol for scripting wompiz (used by
+ * wompizctl and the tests).
  *
  * The socket lives at $XDG_RUNTIME_DIR/wompiz.$WAYLAND_DISPLAY.sock and its
  * path is exported to clients as $WOMPIZ_SOCK. Send one command per line;
@@ -24,6 +24,14 @@
  *   output-remove NAME      unplug an output
  *   reload                  re-read the config file
  *   cube ANGLE|release      hold the cube zoomed out at ANGLE degrees
+ *   fullscreen TITLE        toggle a window's fullscreen state
+ *   hud on|off|toggle       frame-time overlay
+ *   damage                  redraw everything (tests compare against it)
+ *   stats                   "ok N" then per output: name frames=N
+ *                           partial=N scanouts=N skipped=N mode=M damage=F
+ *                           face_res=F
+ *                           cpu_ms=F gpu_ms=F gpu_faces_ms=F (gpu: -1 if
+ *                           the GPU can't time itself)
  *   idle                    replies once no animation is running
  *   quit                    exit the compositor
  */
@@ -142,6 +150,22 @@ static void list_windows(struct ipc_client *c) {
 	}
 }
 
+static void list_stats(struct ipc_client *c) {
+	struct wz_server *s = ipc.server;
+	reply(c, "ok %d", wl_list_length(&s->outputs));
+	struct wz_output *o;
+	wl_list_for_each(o, &s->outputs, link) {
+		const struct wz_frame_stats *st = &o->stats;
+		bool timed = render_gpu_timing();
+		reply(c, "%s frames=%llu partial=%llu scanouts=%llu skipped=%llu mode=%s "
+			"damage=%.3f face_res=%.2f cpu_ms=%.3f gpu_ms=%.3f gpu_faces_ms=%.3f",
+			o->wlr_output->name, (unsigned long long)st->frames,
+			(unsigned long long)st->partial, (unsigned long long)st->scanouts,
+			(unsigned long long)st->skipped, st->mode, st->damage, o->face_res, st->cpu_ms,
+			timed ? st->gpu_ms : -1, timed ? st->gpu_faces_ms : -1);
+	}
+}
+
 static void list_outputs(struct ipc_client *c) {
 	struct wz_server *s = ipc.server;
 	reply(c, "ok %d", wl_list_length(&s->outputs));
@@ -207,6 +231,20 @@ static void run_command(struct ipc_client *c, char *line) {
 	} else if (!strcmp(cmd, "outputs")) {
 		list_outputs(c);
 		return;
+	} else if (!strcmp(cmd, "stats")) {
+		list_stats(c);
+		return;
+	} else if (!strcmp(cmd, "damage")) {
+		server_damage(s);
+	} else if (!strcmp(cmd, "hud")) {
+		hud_toggle(s, on_off(arg, s->hud) > 0);
+	} else if (!strcmp(cmd, "fullscreen") && arg) {
+		struct wz_view *v = find_view(rest_after(copy, 1));
+		if (!v) {
+			reply(c, "error no such window");
+			return;
+		}
+		view_set_fullscreen(v, !v->fullscreen);
 	} else if (!strcmp(cmd, "state")) {
 		struct wz_view *f = focused_view(s);
 		reply(c, "ok ws=%d workspaces=%d expo=%d scale=%d locked=%d lock_client=%d "
@@ -335,7 +373,7 @@ void ipc_frame_tick(struct wz_server *s) {
 	/* keep ticking until every idle waiter has seen a quiet frame */
 	wl_list_for_each(c, &ipc.clients, link) {
 		if (c->waiting_idle) {
-			server_damage(s);
+			server_schedule_frame(s);
 			break;
 		}
 	}

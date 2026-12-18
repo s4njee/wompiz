@@ -14,10 +14,14 @@
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
 #endif
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <EGL/egl.h>
 #include <GLES2/gl2.h>
 #include <GLES2/gl2ext.h>
+#include <drm_fourcc.h>
+#include <pango/pangocairo.h>
 #include <wlr/render/gles2.h>
 #include <wlr/render/pass.h>
 #include <wlr/types/wlr_buffer.h>
@@ -27,6 +31,7 @@
 #include <wlr/types/wlr_session_lock_v1.h>
 #include <wlr/types/wlr_tearing_control_v1.h>
 #include <wlr/util/log.h>
+#include <wlr/util/region.h>
 #include "wompiz.h"
 
 _Static_assert(WOB_G == 4, "bezier evaluation assumes a 4x4 grid");
@@ -40,7 +45,17 @@ struct prog {
 static struct {
 	struct prog rgba, rgbx, ext, shadow, wall, color;
 	bool have_ext;
+	/* GL_EXT_disjoint_timer_query, for the HUD and "stats" */
+	bool have_timer;
+	PFNGLGENQUERIESEXTPROC GenQueries;
+	PFNGLBEGINQUERYEXTPROC BeginQuery;
+	PFNGLENDQUERYEXTPROC EndQuery;
+	PFNGLGETQUERYOBJECTUIVEXTPROC GetQueryObjectuiv;
+	PFNGLGETQUERYOBJECTUI64VEXTPROC GetQueryObjectui64v;
 } gl;
+
+/* cube/expo faces drawn at reduced size use this much of their texture */
+static float face_uv = 1;
 
 /* the output being drawn, and its transform matrix */
 static struct wlr_output *cur_output;
@@ -321,6 +336,18 @@ bool render_init(struct wz_server *server) {
 		return false;
 	}
 	srv = server;
+	if (wlr_gles2_renderer_check_ext(server->renderer, "GL_EXT_disjoint_timer_query")) {
+		gl.GenQueries = (void *)eglGetProcAddress("glGenQueriesEXT");
+		gl.BeginQuery = (void *)eglGetProcAddress("glBeginQueryEXT");
+		gl.EndQuery = (void *)eglGetProcAddress("glEndQueryEXT");
+		gl.GetQueryObjectuiv = (void *)eglGetProcAddress("glGetQueryObjectuivEXT");
+		gl.GetQueryObjectui64v = (void *)eglGetProcAddress("glGetQueryObjectui64vEXT");
+		gl.have_timer = gl.GenQueries && gl.BeginQuery && gl.EndQuery &&
+			gl.GetQueryObjectuiv && gl.GetQueryObjectui64v;
+	}
+	if (!gl.have_timer) {
+		wlr_log(WLR_INFO, "no GPU timer queries: the HUD shows CPU times only");
+	}
 	return true;
 }
 
@@ -777,16 +804,20 @@ void render_output_cleanup(struct wz_output *o) {
 
 /* Each workspace is drawn upright (no output transform) into a texture
  * the size of the output as the user sees it. */
-static void render_faces(struct wz_output *o, GLint target_fb, int pw, int ph) {
+static void render_faces(struct wz_output *o, GLint target_fb, int pw, int ph,
+		float res) {
 	int tw, th;
 	wlr_output_transformed_resolution(o->wlr_output, &tw, &th);
 	int n = o->server->num_ws;
 	ensure_fbos(o, tw, th, n);
 	mat4 proj;
 	m_ortho_box(proj, &o->box);
+	/* at reduced size the face fills the texture's bottom-left part */
+	int vw = (int)ceilf(tw * res), vh = (int)ceilf(th * res);
+	face_uv = res;
 	for (int i = 0; i < n; i++) {
 		glBindFramebuffer(GL_FRAMEBUFFER, o->ws_fbo[i]);
-		glViewport(0, 0, tw, th);
+		glViewport(0, 0, vw, vh);
 		glClearColor(0, 0, 0, 1);
 		glClear(GL_COLOR_BUFFER_BIT);
 		render_ws(o, i, proj, false);
@@ -803,7 +834,7 @@ static void draw_face_tex(GLuint tex, const mat4 mvp, const float c[4][3],
 	glUniform1i(gl.rgba.tex, 0);
 	glUniform1f(gl.rgba.alpha, alpha);
 	glUniform1f(gl.rgba.dim, dim);
-	draw_quad3(&gl.rgba, c, 0, 0, 1, 1);
+	draw_quad3(&gl.rgba, c, 0, 0, face_uv, face_uv);
 }
 
 /* ------------------------------------------------------------------ cube */
@@ -1219,9 +1250,377 @@ static void maybe_tear(struct wz_output *o, struct wlr_output_state *state) {
 	}
 }
 
+bool render_gpu_timing(void) {
+	return gl.have_timer;
+}
+
+bool render_is_plain(struct wz_server *s) {
+	return !s->locked && s->expo_t <= 0 && s->scale_t <= 0.001 && s->zoom <= 1.0001 &&
+		s->cube_zoom <= 0 && !s->cube_held && s->cube_pitch == 0 &&
+		s->cube_angle == s->cube_angle_target;
+}
+
+void render_frame_done(struct wz_output *o) {
+	send_frame_done(o, !render_is_plain(o->server));
+}
+
+static double ms_since(const struct timespec *t0) {
+	struct timespec now;
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	return (now.tv_sec - t0->tv_sec) * 1e3 + (now.tv_nsec - t0->tv_nsec) / 1e6;
+}
+
+/* The topmost window that shows on output o, if it is fullscreen there. */
+bool view_on_output_fullscreen(struct wz_output *o, struct wz_view **out) {
+	struct wz_server *s = o->server;
+	struct wz_view *v;
+	wl_list_for_each(v, &s->views, link) {
+		if (!v->mapped || v->ws != s->ws || v->minimized) {
+			continue;
+		}
+		struct wlr_box g = view_geo(v);
+		struct wlr_box hit;
+		if (!wlr_box_intersection(&hit, &g, &o->box)) {
+			continue;
+		}
+		bool fs = v->fullscreen && wlr_box_contains_point(&o->box,
+			g.x + g.width / 2.0, g.y + g.height / 2.0);
+		if (fs && out) {
+			*out = v;
+		}
+		return fs;
+	}
+	return false;
+}
+
+/* --------------------------------------------------------- direct scan-out
+ * A fullscreen window whose buffer is exactly the output's can be shown
+ * as it is: no copy, no compositing, and games get the lowest latency. */
+static bool try_scanout(struct wz_output *o, struct wlr_output_state *state) {
+	struct wz_server *s = o->server;
+	struct wlr_output *wo = o->wlr_output;
+	struct wz_view *v = NULL;
+	if (!s->cfg.direct_scanout || !render_is_plain(s) || s->animating || s->hud ||
+			!view_on_output_fullscreen(o, &v)) {
+		return false;
+	}
+	struct wlr_surface *surface = view_surface(v);
+	if (!surface || !surface->buffer || v->opacity < 1 || v->open_t < 1 ||
+			v->wob.active) {
+		return false;
+	}
+	/* nothing else may show on top: subsurfaces, popups, X11 menus,
+	 * overlay layers, closing windows */
+	if (!wl_list_empty(&surface->current.subsurfaces_above) ||
+			!wl_list_empty(&surface->current.subsurfaces_below) ||
+			(v->xdg && !wl_list_empty(&v->xdg->base->popups))) {
+		return false;
+	}
+	struct wz_layer *l;
+	wl_list_for_each(l, &o->layers[ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY], link) {
+		if (l->mapped) {
+			return false;
+		}
+	}
+	struct wz_unmanaged *u;
+	wl_list_for_each(u, &s->unmanaged, link) {
+		if (u->mapped && u->ws == s->ws) {
+			return false;
+		}
+	}
+	struct wz_ghost *g;
+	wl_list_for_each(g, &s->ghosts, link) {
+		if (g->ws == s->ws) {
+			return false;
+		}
+	}
+	/* the buffer must be the output, pixel for pixel */
+	struct wlr_buffer *buf = &surface->buffer->base;
+	struct wlr_fbox src;
+	wlr_surface_get_buffer_source_box(surface, &src);
+	if (buf->width != wo->width || buf->height != wo->height ||
+			surface->current.transform != wo->transform ||
+			src.x != 0 || src.y != 0 || src.width != buf->width ||
+			src.height != buf->height ||
+			surface->current.width != o->box.width ||
+			surface->current.height != o->box.height ||
+			v->x != o->box.x || v->y != o->box.y) {
+		return false;
+	}
+	if (!wlr_output_is_direct_scanout_allowed(wo)) {
+		return false;
+	}
+	struct wlr_output_state test;
+	wlr_output_state_init(&test);
+	wlr_output_state_copy(&test, state);
+	wlr_output_state_set_buffer(&test, buf);
+	bool ok = wlr_output_test_state(wo, &test);
+	wlr_output_state_finish(&test);
+	if (!ok) {
+		return false;
+	}
+	wlr_output_state_set_buffer(state, buf);
+	wlr_presentation_surface_scanned_out_on_output(surface, wo);
+	return true;
+}
+
+/* ------------------------------------------------------------ GPU timing */
+
+static void gpu_query_begin(struct wz_output *o, int section) {
+	if (gl.have_timer && o->gpu_query[0][0]) {
+		gl.BeginQuery(GL_TIME_ELAPSED_EXT, o->gpu_query[o->gpu_query_slot][section]);
+	}
+}
+
+static void gpu_query_end(void) {
+	if (gl.have_timer) {
+		gl.EndQuery(GL_TIME_ELAPSED_EXT);
+	}
+}
+
+/* Reads the queries of a frame a few frames back (they are done by now,
+ * and reading them doesn't stall), then reuses its slot. */
+static bool gpu_queries_start(struct wz_output *o) {
+	if (!gl.have_timer) {
+		return false;
+	}
+	if (!o->gpu_query[0][0]) {
+		for (int i = 0; i < 4; i++) {
+			gl.GenQueries(2, o->gpu_query[i]);
+		}
+	}
+	o->gpu_query_slot = (o->gpu_query_slot + 1) % 4;
+	int slot = o->gpu_query_slot;
+	if (o->gpu_query_used[slot]) {
+		GLuint avail = 0;
+		gl.GetQueryObjectuiv(o->gpu_query[slot][1], GL_QUERY_RESULT_AVAILABLE_EXT, &avail);
+		GLint disjoint = 0;
+		glGetIntegerv(GL_GPU_DISJOINT_EXT, &disjoint);
+		if (avail && !disjoint) {
+			GLuint64 faces = 0, compose = 0;
+			if (o->gpu_query_used[slot] > 1) {
+				gl.GetQueryObjectui64v(o->gpu_query[slot][0], GL_QUERY_RESULT_EXT, &faces);
+			}
+			gl.GetQueryObjectui64v(o->gpu_query[slot][1], GL_QUERY_RESULT_EXT, &compose);
+			o->stats.gpu_faces_ms = faces / 1e6;
+			o->stats.gpu_ms = (faces + compose) / 1e6;
+		} else if (!avail) {
+			return false; /* still busy: skip timing this frame */
+		}
+	}
+	return true;
+}
+
+/* -------------------------------------------------------------------- HUD
+ * Super+Shift+P: what each frame costs, top left of every output. */
+
+#define HUD_W 300
+#define HUD_TEXT_H 92
+#define HUD_GRAPH_H 64
+#define HUD_H (HUD_TEXT_H + HUD_GRAPH_H + 12)
+#define HUD_MARGIN 16
+
+static struct wlr_box hud_box(struct wz_output *o) {
+	return (struct wlr_box){ o->box.x + HUD_MARGIN, o->box.y + HUD_MARGIN, HUD_W, HUD_H };
+}
+
+static int hud_fps(struct wz_output *o) {
+	struct timespec now;
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	int n = 0;
+	for (int i = 0; i < HUD_HISTORY; i++) {
+		const struct timespec *t = &o->stats.frame_times[i];
+		double age = (now.tv_sec - t->tv_sec) + (now.tv_nsec - t->tv_nsec) / 1e9;
+		if ((t->tv_sec || t->tv_nsec) && age < 1.0) {
+			n++;
+		}
+	}
+	return n;
+}
+
+/* The HUD's text, made before the render pass (textures can't be made
+ * during one). */
+static void hud_prepare(struct wz_output *o) {
+	struct wz_server *s = o->server;
+	if (!s->hud) {
+		return;
+	}
+	/* new text four times a second is plenty, and costs a lot less */
+	if (o->hud_tex && ms_since(&o->hud_updated) < 250) {
+		return;
+	}
+	clock_gettime(CLOCK_MONOTONIC, &o->hud_updated);
+	const struct wz_frame_stats *st = &o->stats;
+	char text[512];
+	char gpu[96] = "gpu: no timer queries";
+	if (gl.have_timer) {
+		snprintf(gpu, sizeof(gpu), "gpu %6.2f ms  (cube/expo faces %.2f)",
+			st->gpu_ms, st->gpu_faces_ms);
+	}
+	snprintf(text, sizeof(text),
+		"%s  %dx%d  %d fps\n"
+		"last frame: %s, %.0f%% redrawn\n"
+		"cpu %6.2f ms\n"
+		"%s\n"
+		"frames %llu  partial %llu  scan-out %llu",
+		o->wlr_output->name, o->wlr_output->width, o->wlr_output->height, hud_fps(o),
+		st->mode, st->damage * 100, st->cpu_ms, gpu,
+		(unsigned long long)st->frames, (unsigned long long)st->partial,
+		(unsigned long long)st->scanouts);
+
+	float scale = o->wlr_output->scale;
+	int w = (int)ceilf(HUD_W * scale), h = (int)ceilf(HUD_TEXT_H * scale);
+	cairo_surface_t *cs = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, w, h);
+	cairo_t *cr = cairo_create(cs);
+	cairo_scale(cr, scale, scale);
+	PangoLayout *layout = pango_cairo_create_layout(cr);
+	PangoFontDescription *font = pango_font_description_from_string("Monospace 9");
+	pango_layout_set_font_description(layout, font);
+	pango_layout_set_text(layout, text, -1);
+	cairo_move_to(cr, 10, 8);
+	cairo_set_source_rgba(cr, 1, 1, 1, 1);
+	pango_cairo_show_layout(cr, layout);
+	pango_font_description_free(font);
+	g_object_unref(layout);
+	cairo_destroy(cr);
+	cairo_surface_flush(cs);
+	if (o->hud_tex) {
+		wlr_texture_destroy(o->hud_tex);
+	}
+	o->hud_tex = wlr_texture_from_pixels(s->renderer, DRM_FORMAT_ARGB8888,
+		cairo_image_surface_get_stride(cs), w, h, cairo_image_surface_get_data(cs));
+	cairo_surface_destroy(cs);
+}
+
+static void render_hud(struct wz_output *o) {
+	if (!o->server->hud) {
+		return;
+	}
+	mat4 proj;
+	output_proj(proj, o);
+	struct wlr_box b = hud_box(o);
+	draw_color_rect(proj, b.x, b.y, b.width, b.height, 0.05, 0.06, 0.09, 0.82);
+	if (o->hud_tex) {
+		struct deform d = { .x = b.x, .y = b.y };
+		draw_texture(o->hud_tex, proj, &d, 0, 0, HUD_W, HUD_TEXT_H, NULL, 1, 1);
+	}
+	/* frame times, newest on the right: cpu (blue) under gpu (orange);
+	 * the line is 16.7 ms (60 Hz), the top 33 ms */
+	const struct wz_frame_stats *st = &o->stats;
+	double gx = b.x + 10, gy = b.y + HUD_TEXT_H, gw = HUD_W - 20, gh = HUD_GRAPH_H;
+	double px_per_ms = gh / 33.3, bar = gw / HUD_HISTORY;
+	draw_color_rect(proj, gx, gy, gw, gh, 1, 1, 1, 0.06);
+	for (int i = 0; i < HUD_HISTORY; i++) {
+		int k = (st->hist_pos + i) % HUD_HISTORY;
+		double c = fmin(st->hist_cpu[k] * px_per_ms, gh);
+		double g = fmin(st->hist_gpu[k] * px_per_ms, gh - c);
+		double x = gx + i * bar;
+		if (c > 0) {
+			draw_color_rect(proj, x, gy + gh - c, bar, c, 0.35, 0.65, 1.0, 0.9);
+		}
+		if (g > 0) {
+			draw_color_rect(proj, x, gy + gh - c - g, bar, g, 1.0, 0.6, 0.2, 0.9);
+		}
+	}
+	draw_color_rect(proj, gx, gy + gh - 16.7 * px_per_ms, gw, 1, 1, 1, 1, 0.5);
+}
+
+static int hud_tick(void *data) {
+	struct wz_server *s = data;
+	if (s->hud) {
+		struct wz_output *o;
+		wl_list_for_each(o, &s->outputs, link) {
+			o->hud_tick = true; /* refresh the numbers even when idle */
+			wlr_output_schedule_frame(o->wlr_output);
+		}
+		wl_event_source_timer_update(s->hud_timer, 500);
+	}
+	return 0;
+}
+
+void hud_toggle(struct wz_server *s, int on) {
+	s->hud = on < 0 ? !s->hud : on;
+	if (!s->hud_timer) {
+		s->hud_timer = wl_event_loop_add_timer(wl_display_get_event_loop(s->display),
+			hud_tick, s);
+	}
+	wl_event_source_timer_update(s->hud_timer, s->hud ? 500 : 0);
+	struct wz_output *o;
+	wl_list_for_each(o, &s->outputs, link) {
+		struct wlr_box b = hud_box(o);
+		damage_layout_box(s, &b);
+	}
+}
+
+void render_finish(struct wz_server *s) {
+	if (s->hud_timer) {
+		wl_event_source_remove(s->hud_timer);
+		s->hud_timer = NULL;
+	}
+	/* outputs outlive the renderer at shutdown: free their textures now */
+	struct wz_output *o;
+	wl_list_for_each(o, &s->outputs, link) {
+		if (o->hud_tex) {
+			wlr_texture_destroy(o->hud_tex);
+			o->hud_tex = NULL;
+		}
+	}
+}
+
+/* Adds a layout box to this output's damage without asking for a frame. */
+static void add_box_damage(struct wz_output *o, struct wlr_box box) {
+	struct wlr_output *wo = o->wlr_output;
+	pixman_region32_t r;
+	pixman_region32_init_rect(&r, box.x - o->box.x, box.y - o->box.y, box.width,
+		box.height);
+	wlr_region_scale(&r, &r, wo->scale);
+	int tw, th;
+	wlr_output_transformed_resolution(wo, &tw, &th);
+	wlr_region_transform(&r, &r, wlr_output_transform_invert(wo->transform), tw, th);
+	wlr_damage_ring_add(&o->damage_ring, &r);
+	pixman_region32_fini(&r);
+}
+
+static void record_stats(struct wz_output *o, const char *mode, double damage,
+		const struct timespec *t0, bool counted) {
+	struct wz_frame_stats *st = &o->stats;
+	st->mode = mode;
+	st->damage = damage;
+	st->cpu_ms = ms_since(t0);
+	if (!counted) {
+		return; /* a HUD refresh, not a real frame */
+	}
+	st->frames++;
+	st->hist_cpu[st->hist_pos] = st->cpu_ms;
+	st->hist_gpu[st->hist_pos] = st->gpu_ms;
+	st->hist_pos = (st->hist_pos + 1) % HUD_HISTORY;
+	clock_gettime(CLOCK_MONOTONIC, &st->frame_times[st->ft_pos]);
+	st->ft_pos = (st->ft_pos + 1) % HUD_HISTORY;
+}
+
+/* The parts of the buffer to redraw, as scissor rectangles. Few rects
+ * are drawn one by one; many are merged into their bounding box. */
+static int damage_rects(const pixman_region32_t *damage, pixman_box32_t *out, int max) {
+	int n;
+	const pixman_box32_t *rects = pixman_region32_rectangles(damage, &n);
+	if (n > max) {
+		out[0] = *pixman_region32_extents(damage);
+		return 1;
+	}
+	memcpy(out, rects, n * sizeof(*rects));
+	return n;
+}
+
 void render_output(struct wz_output *o) {
 	struct wz_server *s = o->server;
 	struct wlr_output *wo = o->wlr_output;
+	struct timespec t0;
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	/* a frame with real changes, not only a HUD refresh */
+	bool counted = pixman_region32_not_empty(&o->damage_ring.current) ||
+		wo->needs_frame || s->animating;
+	o->hud_tick = false;
+
 	struct wlr_output_state state;
 	wlr_output_state_init(&state);
 	struct wlr_gamma_control_v1 *gamma = NULL;
@@ -1229,16 +1628,87 @@ void render_output(struct wz_output *o) {
 		gamma = wlr_gamma_control_manager_v1_get_control(s->gamma, wo);
 		wlr_gamma_control_v1_apply(gamma, &state);
 	}
+	bool locked = s->locked;
+	bool cube = !locked && (s->cube_zoom > 0 || s->cube_held || s->cube_pitch != 0 ||
+		s->cube_angle != s->cube_angle_target);
+	bool expo = !locked && s->expo_t > 0;
+	bool plain = render_is_plain(s);
+	output_update_vrr(o, &state);
+
+	if (try_scanout(o, &state)) {
+		bool ok = wlr_output_commit_state(wo, &state);
+		wlr_output_state_finish(&state);
+		if (ok) {
+			o->scanned_out = true;
+			o->stats.scanouts++;
+			record_stats(o, "scan-out", 0, &t0, counted);
+			if (o->gamma_dirty) {
+				o->gamma_dirty = false;
+			}
+			send_frame_done(o, false);
+			return;
+		}
+		/* the commit failed after all: composite */
+		wlr_output_state_init(&state);
+		if (o->gamma_dirty && gamma) {
+			wlr_gamma_control_v1_apply(gamma, &state);
+		}
+		o->vrr_on = !o->vrr_on; /* not committed: try again */
+		output_update_vrr(o, &state);
+	}
+	if (o->scanned_out) {
+		/* our buffers haven't seen what the client drew meanwhile */
+		o->scanned_out = false;
+		wlr_damage_ring_add_whole(&o->damage_ring);
+	}
+	if (!plain || s->animating) {
+		wlr_damage_ring_add_whole(&o->damage_ring);
+	}
+	if (s->hud) {
+		add_box_damage(o, hud_box(o));
+	}
+
+	/* cube and expo faces: half size while the view moves, then full */
+	float face_res = 1;
+	if (cube || expo) {
+		float key[4] = { s->cube_angle, s->cube_zoom, s->cube_pitch, s->expo_t };
+		if (memcmp(key, o->face_key, sizeof(key))) {
+			memcpy(o->face_key, key, sizeof(key));
+			o->face_moved = t0;
+		}
+		if (s->cfg.fx.lowres_faces && ms_since(&o->face_moved) < 150) {
+			face_res = 0.5;
+		}
+	}
+	o->face_res = face_res;
+
 	deco_prepare(s); /* textures can't be made inside the render pass */
+	struct timespec h0;
+	clock_gettime(CLOCK_MONOTONIC, &h0);
+	hud_prepare(o);
+	double hud_ms = ms_since(&h0); /* the HUD doesn't count itself */
 	struct wlr_render_pass *pass = wlr_output_begin_render_pass(wo, &state, NULL);
 	if (!pass) {
 		wlr_output_state_finish(&state);
 		return;
 	}
-	bool locked = s->locked;
-	bool cube = !locked && (s->cube_zoom > 0 || s->cube_held || s->cube_pitch != 0 ||
-		s->cube_angle != s->cube_angle_target);
-	bool expo = !locked && s->expo_t > 0;
+	/* what changed since this buffer was last drawn */
+	pixman_region32_t frame_damage, damage;
+	pixman_region32_init(&frame_damage);
+	pixman_region32_init(&damage);
+	pixman_region32_copy(&frame_damage, &o->damage_ring.current);
+	wlr_damage_ring_rotate_buffer(&o->damage_ring, state.buffer, &damage);
+	pixman_region32_intersect_rect(&damage, &damage, 0, 0, wo->width, wo->height);
+	pixman_region32_intersect_rect(&frame_damage, &frame_damage, 0, 0, wo->width,
+		wo->height);
+	double area = 0;
+	int nrects;
+	const pixman_box32_t *all = pixman_region32_rectangles(&damage, &nrects);
+	for (int i = 0; i < nrects; i++) {
+		area += (double)(all[i].x2 - all[i].x1) * (all[i].y2 - all[i].y1);
+	}
+	double share = area / ((double)wo->width * wo->height);
+	bool whole = share > 0.999;
 
 	if (ensure_programs(s)) {
 		cur_output = wo;
@@ -1246,6 +1716,7 @@ void render_output(struct wz_output *o) {
 		GLint fb = 0;
 		glGetIntegerv(GL_FRAMEBUFFER_BINDING, &fb);
 		int pw = wo->width, ph = wo->height;
+		bool timing = gpu_queries_start(o);
 		glViewport(0, 0, pw, ph);
 		glDisable(GL_SCISSOR_TEST);
 		glDisable(GL_DEPTH_TEST);
@@ -1256,18 +1727,32 @@ void render_output(struct wz_output *o) {
 		glClearColor(0, 0, 0, 1);
 
 		if (locked) {
+			if (timing) {
+				gpu_query_begin(o, 1);
+			}
 			glClear(GL_COLOR_BUFFER_BIT);
 			render_locked(o);
+			render_hud(o);
 		} else if (expo || cube) {
-			render_faces(o, fb, pw, ph);
+			if (timing) {
+				gpu_query_begin(o, 0);
+			}
+			render_faces(o, fb, pw, ph, face_res);
+			if (timing) {
+				gpu_query_end();
+				gpu_query_begin(o, 1);
+			}
 			glClear(GL_COLOR_BUFFER_BIT);
 			if (expo) {
 				render_expo(o);
 			} else {
 				render_cube(o);
 			}
-		} else {
-			glClear(GL_COLOR_BUFFER_BIT);
+			render_hud(o);
+		} else if (pixman_region32_not_empty(&damage)) {
+			if (timing) {
+				gpu_query_begin(o, 1);
+			}
 			mat4 proj;
 			output_proj(proj, o);
 			if (s->zoom > 1.0001) {
@@ -1277,22 +1762,51 @@ void render_output(struct wz_output *o) {
 				m_scale(proj, s->zoom, s->zoom, 1);
 				m_translate(proj, -cx, -cy, 0);
 			}
-			render_ws(o, s->ws, proj, true);
+			/* buffer rows are stored top first and drawn that way (see
+			 * the top of this file), so buffer coordinates are scissor
+			 * coordinates as they are */
+			pixman_box32_t rects[4];
+			int n = whole ? 0 : damage_rects(&damage, rects, 4);
+			if (n) {
+				glEnable(GL_SCISSOR_TEST);
+			}
+			for (int i = 0; i < (n ? n : 1); i++) {
+				if (n) {
+					glScissor(rects[i].x1, rects[i].y1, rects[i].x2 - rects[i].x1,
+						rects[i].y2 - rects[i].y1);
+				}
+				glClear(GL_COLOR_BUFFER_BIT);
+				render_ws(o, s->ws, proj, true);
+				render_hud(o);
+			}
+			glDisable(GL_SCISSOR_TEST);
+		} else {
+			timing = false; /* nothing drawn */
+		}
+		if (timing) {
+			gpu_query_end();
+			o->gpu_query_used[o->gpu_query_slot] = (expo || cube) ? 2 : 1;
+		} else {
+			o->gpu_query_used[o->gpu_query_slot] = 0;
 		}
 
 		glBindFramebuffer(GL_FRAMEBUFFER, fb);
 		glUseProgram(0);
 		glActiveTexture(GL_TEXTURE0);
 		glBindTexture(GL_TEXTURE_2D, 0);
+		glBindBuffer(GL_ARRAY_BUFFER, 0);
 		glViewport(0, 0, pw, ph);
 		cur_output = NULL;
 	}
 
-	wlr_output_add_software_cursors_to_render_pass(wo, pass, NULL);
+	wlr_output_add_software_cursors_to_render_pass(wo, pass, &damage);
 	if (!wlr_render_pass_submit(pass)) {
+		pixman_region32_fini(&frame_damage);
+		pixman_region32_fini(&damage);
 		wlr_output_state_finish(&state);
 		return;
 	}
+	wlr_output_state_set_damage(&state, &frame_damage);
 	if (!locked && !expo && !cube) {
 		maybe_tear(o, &state);
 	}
@@ -1307,5 +1821,26 @@ void render_output(struct wz_output *o) {
 	if (ok && locked) {
 		session_lock_output_rendered(o);
 	}
+	if (!ok) {
+		wlr_damage_ring_add_whole(&o->damage_ring);
+	}
+	const char *mode = locked ? "locked" : expo ? "expo" : cube ? "cube" :
+		whole ? "full" : "partial";
+	if (!whole && plain && counted) {
+		o->stats.partial++;
+	}
+	record_stats(o, mode, share, &t0, counted);
+	o->stats.cpu_ms -= hud_ms;
+	if (counted) {
+		int last = (o->stats.hist_pos + HUD_HISTORY - 1) % HUD_HISTORY;
+		o->stats.hist_cpu[last] = o->stats.cpu_ms;
+	}
+	pixman_region32_fini(&frame_damage);
+	pixman_region32_fini(&damage);
 	send_frame_done(o, expo || cube);
+	if (face_res < 1) {
+		/* draw the faces sharp once the view stops */
+		wlr_damage_ring_add_whole(&o->damage_ring);
+		wlr_output_schedule_frame(wo);
+	}
 }

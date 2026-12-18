@@ -19,6 +19,7 @@ xkbcommon = dependency('xkbcommon')
 xcb = dependency('xcb')
 xcb_icccm = dependency('xcb-icccm')
 glesv2 = dependency('glesv2')
+egl = dependency('egl')
 pixman = dependency('pixman-1')
 libinput = dependency('libinput')
 pangocairo = dependency('pangocairo')
@@ -44,7 +45,7 @@ wompiz = executable('wompiz',
   ['src/main.c', 'src/render.c', 'src/wobbly.c', 'src/ipc.c', 'src/config.c',
    'src/output.c', 'src/input.c', 'src/session.c', 'src/deco.c',
    'src/wallpaper.c'] + proto_src,
-  dependencies: [wlroots, wayland_server, xkbcommon, glesv2, pixman, xcb, xcb_icccm,
+  dependencies: [wlroots, wayland_server, xkbcommon, glesv2, egl, pixman, xcb, xcb_icccm,
     libinput, pangocairo, gdk_pixbuf, math],
   install: true)
 

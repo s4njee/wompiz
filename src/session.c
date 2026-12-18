@@ -506,7 +506,7 @@ static void set_gamma(struct wl_listener *listener, void *data) {
 	struct wz_output *o = e->output->data;
 	if (o) {
 		o->gamma_dirty = true;
-		o->dirty = true;
+		wlr_damage_ring_add_whole(&o->damage_ring);
 		wlr_output_schedule_frame(e->output);
 	}
 }

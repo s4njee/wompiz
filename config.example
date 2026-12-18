@@ -12,6 +12,8 @@
 # workspaces = 4
 # 3-finger swipe turns the cube, 4-finger swipe up/down: expo/scale
 # gestures = yes
+# show fullscreen windows without compositing when they fit the monitor
+# direct_scanout = yes
 # export WAYLAND_DISPLAY etc. to dbus/systemd for portals:
 # auto = only when started from a TTY/display manager
 # import_environment = auto
@@ -22,6 +24,7 @@
 # cube_reflection = yes
 # open_close = yes        ; window open/close/minimize animations
 # shadows = yes
+# lowres_faces = yes      ; cube/expo faces at half size while they move
 
 [wobbly]
 # spring = 380
@@ -35,7 +38,7 @@
 # scale = 1.25
 # transform = normal     ; normal 90 180 270 flipped flipped-90 ...
 # position = 0,0
-# adaptive_sync = no
+# adaptive_sync = no     ; yes, no, or fullscreen: only for fullscreen windows
 # enabled = yes
 
 [decorations]
@@ -64,7 +67,7 @@
 # names: Return, Tab, Left, F1, XF86AudioRaiseVolume, a, 1, ...
 # Actions: exec CMD, terminal, launcher, close, maximize, fullscreen,
 #   minimize, expo, scale, cycle-windows, workspace N|prev|next,
-#   move-to-workspace N|prev|next, zoom-in, zoom-out, reload, quit,
+#   move-to-workspace N|prev|next, zoom-in, zoom-out, reload, hud, quit,
 #   none (removes a default binding).
 # These are the defaults:
 # Super+Return = terminal
@@ -88,6 +91,7 @@
 # Super+1 .. Super+8 = workspace 1 .. 8
 # Super+Shift+1 .. Super+Shift+8 = move-to-workspace 1 .. 8
 # Super+Shift+R = reload
+# Super+Shift+P = hud      ; frame-time overlay
 # Super+Shift+E = quit
 # Examples:
 # Super+L = exec swaylock -f

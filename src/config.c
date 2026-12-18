@@ -162,7 +162,7 @@ static bool set_output(struct wz_output_cfg *oc, const char *k, const char *v) {
 		return oc->has_position;
 	}
 	if (!strcmp(k, "adaptive_sync")) {
-		oc->adaptive_sync = parse_bool(v);
+		oc->adaptive_sync = !strcasecmp(v, "fullscreen") ? 2 : parse_bool(v);
 		return oc->adaptive_sync >= 0;
 	}
 	return false;
@@ -234,6 +234,7 @@ static bool parse_action(const char *v, struct wz_binding *b) {
 		{ "cycle-windows", ACT_CYCLE }, { "workspace", ACT_WORKSPACE },
 		{ "move-to-workspace", ACT_MOVE_TO_WORKSPACE }, { "zoom-in", ACT_ZOOM_IN },
 		{ "zoom-out", ACT_ZOOM_OUT }, { "reload", ACT_RELOAD }, { "quit", ACT_QUIT },
+		{ "hud", ACT_HUD },
 	};
 	char name[32];
 	if (sscanf(v, "%31s", name) != 1) {
@@ -314,6 +315,7 @@ static void default_bindings(struct wz_config *c) {
 		{ "Ctrl+Alt+Shift+Left", "move-to-workspace prev" },
 		{ "Ctrl+Alt+Shift+Right", "move-to-workspace next" },
 		{ "Super+Shift+R", "reload" }, { "Super+Shift+E", "quit" },
+		{ "Super+Shift+P", "hud" },
 	};
 	for (size_t i = 0; i < sizeof(defs) / sizeof(defs[0]); i++) {
 		bind(c, defs[i][0], defs[i][1]);
@@ -339,6 +341,7 @@ static bool set_effects(struct wz_config *c, const char *k, const char *v) {
 		{ "wobbly", &c->fx.wobbly }, { "cube", &c->fx.cube },
 		{ "cube_reflection", &c->fx.cube_reflection },
 		{ "open_close", &c->fx.open_close }, { "shadows", &c->fx.shadows },
+		{ "lowres_faces", &c->fx.lowres_faces },
 	};
 	for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); i++) {
 		if (!strcmp(k, fields[i].key)) {
@@ -516,9 +519,9 @@ static void parse_file(struct wz_config *c, FILE *f, const char *path) {
 			} else if (!strcmp(k, "import_environment")) {
 				c->import_environment = !strcmp(v, "auto") ? -1 : parse_bool(v);
 				ok = !strcmp(v, "auto") || c->import_environment >= 0;
-			} else if (!strcmp(k, "gestures")) {
+			} else if (!strcmp(k, "gestures") || !strcmp(k, "direct_scanout")) {
 				int b = parse_bool(v);
-				c->gestures = b == 1;
+				*(k[0] == 'g' ? &c->gestures : &c->direct_scanout) = b == 1;
 				ok = b >= 0;
 			} else if (!strcmp(k, "workspaces")) {
 				c->workspaces = atoi(v);
@@ -632,7 +635,8 @@ void config_load(struct wz_config *c, const char *path) {
 	c->workspaces = 4;
 	default_bindings(c);
 	c->fx.wobbly = c->fx.cube = c->fx.cube_reflection = true;
-	c->fx.open_close = c->fx.shadows = true;
+	c->fx.open_close = c->fx.shadows = c->fx.lowres_faces = true;
+	c->direct_scanout = true;
 	c->deco.server_side = true;
 	c->deco.title_height = 30;
 	c->deco.border_width = 1;

@@ -308,14 +308,21 @@ class Connection:
 
 # ------------------------------------------------------------------ helpers
 
-def shm_buffer(conn, shm, w, h, color):
-    """A w x h XRGB buffer filled with 0xRRGGBB."""
+def shm_buffer(conn, shm, w, h, color, patch=None):
+    """A w x h XRGB buffer filled with 0xRRGGBB, with an optional
+    (x, y, w, h, color) rectangle painted on top."""
     stride = w * 4
     size = stride * h
     fd = os.memfd_create("wl-test")
     os.ftruncate(fd, size)
     with mmap.mmap(fd, size) as m:
         m.write(struct.pack("<I", 0xff000000 | color) * (w * h))
+        if patch:
+            px, py, pw, ph, pc = patch
+            row = struct.pack("<I", 0xff000000 | pc) * pw
+            for y in range(py, py + ph):
+                m.seek((y * w + px) * 4)
+                m.write(row)
     pool = shm.create_pool(fd, size)
     os.close(fd)
     buf = pool.create_buffer(0, w, h, stride, 1)  # 1 = XRGB8888
@@ -326,8 +333,12 @@ def shm_buffer(conn, shm, w, h, color):
 class Window:
     """An xdg-shell toplevel filled with one colour."""
 
-    def __init__(self, conn, title, w, h, color, decorations=False):
+    def __init__(self, conn, title, w, h, color, decorations=False, follow_size=False):
+        """follow_size: draw a new buffer at whatever size the compositor
+        asks for (maximized, fullscreen)."""
         self.conn = conn
+        self.follow_size = follow_size
+        self.patch = None
         self.w, self.h, self.color = w, h, color
         self.compositor = conn.bind("wl_compositor", 6)
         self.shm = conn.bind("wl_shm", 1)
@@ -353,12 +364,31 @@ class Window:
         if self.destroyed:
             return  # an event that crossed our destroy request
         self.xdg.ack_configure(serial)
-        if not self.configured:
+        cfg = self.toplevel.last("configure")
+        resize = (self.follow_size and cfg and cfg["width"] > 0 and cfg["height"] > 0
+                  and (cfg["width"], cfg["height"]) != (self.w, self.h))
+        if resize:
+            self.w, self.h = cfg["width"], cfg["height"]
+            self.patch = None
+        if not self.configured or resize:
             self.surface.attach(shm_buffer(self.conn, self.shm, self.w, self.h,
-                                           self.color), 0, 0)
+                                           self.color, self.patch), 0, 0)
             self.surface.damage_buffer(0, 0, self.w, self.h)
         self.surface.commit()
         self.configured = True
+
+    def paint(self, color, x, y, w, h):
+        """Draws a rectangle in a new buffer (the previous one is gone from
+        it) and damages only those two parts."""
+        old = self.patch
+        self.patch = (x, y, w, h, color)
+        self.surface.attach(shm_buffer(self.conn, self.shm, self.w, self.h,
+                                       self.color, self.patch), 0, 0)
+        self.surface.damage_buffer(x, y, w, h)
+        if old:
+            self.surface.damage_buffer(*old[:4])
+        self.surface.commit()
+        self.conn.roundtrip()
 
     def destroy(self):
         self.destroyed = True

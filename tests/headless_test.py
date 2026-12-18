@@ -96,6 +96,16 @@ class Screenshot:
         i = (y * self.w + x) * 3
         return tuple(self.px[i:i + 3])
 
+    def differing(self, other):
+        """How many pixels differ from another screenshot of the same size."""
+        if self.px == other.px:
+            return 0
+        a, b = memoryview(self.px), memoryview(other.px)
+        bad = [i // 3 for i in range(0, len(a), 3) if a[i:i + 3] != b[i:i + 3]]
+        xs, ys = [i % self.w for i in bad], [i // self.w for i in bad]
+        self.diff_box = (min(xs), min(ys), max(xs) + 1, max(ys) + 1)
+        return len(bad)
+
     def bbox(self, color, step=1):
         """Bounding box (x0, y0, x1, y1) of pixels exactly equal to color."""
         c = bytes(color)
@@ -213,6 +223,19 @@ class Wompiz:
             outs.append({"name": f[0], "box": tuple(map(int, f[1:5])),
                          "scale": float(f[5]), "transform": f[6], "enabled": f[7] == "1"})
         return outs
+
+    def stats(self):
+        """Per output: frames drawn, how, and what they cost."""
+        n = int(self.cmd("stats").split()[1])
+        out = []
+        for _ in range(n):
+            f = self.sock.readline().split()
+            d = {"name": f[0]}
+            for kv in f[1:]:
+                k, v = kv.split("=", 1)
+                d[k] = v if k == "mode" else float(v)
+            out.append(d)
+        return out
 
     def screenshot(self):
         out = subprocess.run(["grim", "-t", "ppm", "-"], env=self.env,
@@ -565,7 +588,7 @@ def test_taskbar_minimize(wz, ctx):
     tool.roundtrip()
     wz.wait(lambda: wz.window("blue")["flags"] == "f", "blue restored and focused")
     wz.cmd("idle")
-    check(wz.screenshot().bbox(BLUE) == (100, 100, 400, 300), "restored window not drawn")
+    check(wz.screenshot().bbox(BLUE) == (100, 100, 400, 300), f"restored window not drawn: {wz.screenshot().bbox(BLUE)}")
     vin.key(KEY_H, MOD_SUPER)
     check("m" in wz.window("blue")["flags"], "Super+H did not minimize")
     wz.cmd("activate blue")
@@ -755,6 +778,10 @@ def test_output_scale_transform(wz, ctx):
             min(720, 2 * (top["x"] + top["w"])), min(1280, 2 * (top["y"] + top["h"])))
     got = shot.bbox(color)
     check(got and near(got, want), f"{top['title']} drawn at {got}, want {want}")
+    # partial redraws land in the right place on a rotated HiDPI output
+    wz.cmd("activate blue")
+    wz.cmd("idle")
+    check_partial_matches_full(wz, app.win, "rotated 2x")
     configure(0, 1.0)
     out = wz.outputs()[0]
     check(out["box"] == (0, 0, W, H), f"output not restored: {out}")
@@ -875,6 +902,132 @@ def test_server_decorations(wz, ctx):
     wz.cmd("idle")
 
 
+def check_partial_matches_full(wz, win, what):
+    """Paints patches with damage for just those, so the following frames
+    are partial, then compares the screen with a full redraw."""
+    colors = [0xff0000, 0x00ff00, 0x0000ff, 0xffff00, 0xff00ff]
+    for i, c in enumerate(colors):
+        n = wz.stats()[0]["partial"]
+        win.paint(c, 10 + 30 * i, 20 + 10 * i, 40, 30)
+        wz.wait(lambda: wz.stats()[0]["partial"] > n, f"{what}: partial frame {i}")
+    st = wz.stats()[0]
+    check(st["mode"] == "partial" and 0 < st["damage"] < 0.02, f"{what}: last frame {st}")
+    partial = wz.screenshot()
+    wz.cmd("damage")
+    wz.cmd("idle")
+    full = wz.screenshot()
+    bad = partial.differing(full)
+    check(bad == 0, f"{what}: {bad} pixels differ between partial redraws and a full "
+          f"one, in {getattr(partial, 'diff_box', None)}")
+    return full
+
+
+def test_damage_tracking(wz, ctx):
+    """An idle desktop draws nothing; a client redraws only what it
+    damaged, and the result is the same as a full redraw."""
+    conn = wz.connect()
+    win = wl.Window(conn, "dmg", 300, 200, 0x303030)
+    wz.wait_window("dmg")
+    wz.cmd("move 200 150 dmg")
+    wz.cmd("idle")
+    time.sleep(0.2)
+    before = wz.stats()[0]
+    time.sleep(1)
+    after = wz.stats()[0]
+    check(after["frames"] == before["frames"],
+          f"idle desktop drew {after['frames'] - before['frames']:.0f} frames in a second")
+    shot = check_partial_matches_full(wz, win, "1x")
+    check(shot.get(200 + 10 + 30 * 4 + 5, 150 + 20 + 40 + 5) == (255, 0, 255),
+          "last patch not on screen")
+    check(shot.get(200 + 5, 150 + 5) == (0x30, 0x30, 0x30), "window background")
+    # focus moving between windows recolours their title bars, though the
+    # clients themselves draw nothing new
+    other = wl.Window(conn, "dmg-deco", 200, 120, 0x404040, decorations=True)
+    wz.wait_window("dmg-deco")
+    wz.cmd("move 700 100 dmg-deco")
+    wz.cmd("idle")
+    wz.cmd("activate dmg")
+    wz.cmd("idle")
+    shot = wz.screenshot()
+    wz.cmd("damage")
+    wz.cmd("idle")
+    bad = shot.differing(wz.screenshot())
+    check(bad == 0, f"focus change: {bad} stale pixels in {getattr(shot, 'diff_box', None)}")
+    other.destroy()
+    win.destroy()
+    conn.roundtrip()
+    conn.close()
+    wz.cmd("idle")
+
+
+def test_direct_scanout(wz, ctx):
+    """A fullscreen window with a buffer the size of the output is shown as
+    it is, until something has to be drawn on top of it."""
+    conn = wz.connect()
+    win = wl.Window(conn, "game", 640, 480, 0x00aa55, follow_size=True)
+    wz.wait_window("game")
+    wz.cmd("fullscreen game")
+    conn.wait_for(lambda: (win.w, win.h) == (W, H), what="fullscreen size")
+    wz.cmd("idle")
+    n = wz.stats()[0]["scanouts"]
+    win.paint(0x2040ff, 100, 100, 50, 50)
+    wz.wait(lambda: wz.stats()[0]["scanouts"] > n, "a scanned-out frame")
+    check(wz.stats()[0]["mode"] == "scan-out", f"stats {wz.stats()[0]}")
+    shot = wz.screenshot()
+    check(shot.get(640, 360) == (0, 0xaa, 0x55) and shot.get(120, 120) == (0x20, 0x40, 0xff),
+          f"scanned-out frame shows {shot.get(640, 360)} {shot.get(120, 120)}")
+    # the HUD is drawn on top, so the window must be composited
+    wz.cmd("hud on")
+    n = wz.stats()[0]["frames"]
+    win.paint(0x2040ff, 200, 100, 50, 50)
+    wz.wait(lambda: wz.stats()[0]["frames"] > n, "a frame with the HUD")
+    check(wz.stats()[0]["mode"] != "scan-out", "scanned out under the HUD")
+    check(max(wz.screenshot().get(HUD := 20, HUD)) < 60, "HUD panel not drawn")
+    wz.cmd("hud off")
+    wz.cmd("fullscreen game")
+    win.destroy()
+    conn.roundtrip()
+    conn.close()
+    wz.cmd("idle")
+
+
+def test_hud(wz, ctx):
+    """Super+Shift+P shows frame times; it goes away again."""
+    vin = ctx["vin"]
+    clean = wz.screenshot()
+    vin.key(25, MOD_SUPER | 1)  # Super+Shift+P
+    wz.cmd("idle")
+    shot = wz.screenshot()
+    panel = shot.get(24, 24)
+    check(panel != clean.get(24, 24) and max(panel) < 60, f"HUD background {panel}")
+    text = sum(1 for y in range(20, 110, 2) for x in range(20, 310, 2)
+               if min(shot.get(x, y)) > 180)
+    check(text > 40, f"HUD text: {text} bright pixels")
+    vin.key(25, MOD_SUPER | 1)
+    wz.cmd("idle")
+    check(wz.screenshot().differing(clean) == 0, "HUD still drawn after hiding it")
+
+
+def test_lowres_faces(wz, ctx):
+    """Expo faces are drawn at half size while zooming, sharp at rest."""
+    wz.cmd("expo on")
+    seen = set()
+    deadline = time.time() + 3
+    while time.time() < deadline:
+        st = wz.stats()[0]
+        seen.add((st["mode"], st["face_res"]))
+        if wz.state()["expo"] == "1" and ("expo", 1.0) in seen and len(seen) > 2:
+            break
+        time.sleep(0.01)
+    wz.cmd("idle")
+    time.sleep(0.3)
+    st = wz.stats()[0]
+    wz.cmd("expo off")
+    wz.cmd("idle")
+    check(("expo", 0.5) in seen, f"no reduced-size frames while zooming: {seen}")
+    check(st["mode"] == "expo" and st["face_res"] == 1.0, f"expo at rest: {st}")
+
+
 def test_close(wz, ctx):
     ctx["app"].win.destroy()
     ctx["app"].conn.roundtrip()
@@ -893,7 +1046,8 @@ TESTS = [test_wallpaper, test_globals, test_window_placement, test_expo, test_sc
          test_shortcuts_inhibit, test_pointer_lock_and_confine, test_taskbar_minimize,
          test_workspaces_protocol, test_idle, test_session_lock, test_drag_and_clamp,
          test_output_scale_transform, test_output_power, test_hotplug,
-         test_server_decorations, test_close]
+         test_server_decorations, test_damage_tracking, test_direct_scanout, test_hud,
+         test_lowres_faces, test_close]
 
 CONFIG = """
 # exercised by test_config_file
@@ -902,6 +1056,7 @@ import_environment = no
 [output HEADLESS-1]
 scale = 2
 transform = 180   ; upside down (inline comments are allowed)
+adaptive_sync = fullscreen
 [keyboard]
 layout = de
 repeat_rate = 30

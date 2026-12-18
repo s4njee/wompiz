@@ -15,6 +15,7 @@
 #include <wlr/render/wlr_renderer.h>
 #include <wlr/types/wlr_compositor.h>
 #include <wlr/types/wlr_cursor.h>
+#include <wlr/types/wlr_damage_ring.h>
 #include <wlr/types/wlr_layer_shell_v1.h>
 #include <wlr/types/wlr_output.h>
 #include <wlr/types/wlr_output_layout.h>
@@ -78,6 +79,7 @@ struct wz_view {
 	int ws;
 	double x, y; /* layout position of the surface origin */
 	float opacity; /* user controlled, 0.1 .. 1 */
+	int damage_w, damage_h; /* surface size at the last commit: a resize redraws all */
 	float open_t; /* 0 -> 1 open animation progress */
 
 	struct wz_wobbly wob;
@@ -154,6 +156,24 @@ struct wz_popup {
 	struct wl_listener commit, destroy;
 };
 
+#define HUD_HISTORY 120
+
+/* What drawing an output cost: the IPC "stats" command and the HUD. */
+struct wz_frame_stats {
+	uint64_t frames; /* frames drawn by wompiz */
+	uint64_t partial; /* ... of which only the damaged part */
+	uint64_t scanouts; /* frames where a fullscreen window was shown directly */
+	uint64_t skipped; /* frame events with nothing to draw */
+	const char *mode; /* how the last frame was made */
+	double cpu_ms; /* last frame, wompiz's own work */
+	double gpu_faces_ms, gpu_ms; /* last measured GPU time: cube/expo faces, all */
+	double damage; /* share of the output the last frame redrew */
+	float hist_cpu[HUD_HISTORY], hist_gpu[HUD_HISTORY];
+	int hist_pos;
+	struct timespec frame_times[HUD_HISTORY]; /* for frames per second */
+	int ft_pos;
+};
+
 struct wz_output {
 	struct wl_list link;
 	struct wz_server *server;
@@ -161,7 +181,23 @@ struct wz_output {
 	struct wlr_box box; /* in layout coords */
 	struct wlr_box usable; /* box minus exclusive zones */
 	struct wl_list layers[4];
-	bool dirty;
+	/* what changed since each buffer was last drawn, in buffer pixels */
+	struct wlr_damage_ring damage_ring;
+	bool scanned_out; /* the last frame was a client buffer */
+	bool vrr_on; /* adaptive_sync = fullscreen: currently enabled */
+	bool vrr_unsupported;
+	struct wz_frame_stats stats;
+	/* cube/expo faces: drawn at reduced size while the view moves */
+	float face_key[4];
+	struct timespec face_moved;
+	float face_res; /* share of full size the faces were drawn at */
+	/* GPU timer queries (GL_EXT_disjoint_timer_query), a few frames deep */
+	GLuint gpu_query[4][2];
+	uint8_t gpu_query_used[4]; /* 0 unused, 1 compose only, 2 faces too */
+	int gpu_query_slot;
+	struct wlr_texture *hud_tex;
+	bool hud_tick; /* the HUD timer asked for a frame */
+	struct timespec hud_updated; /* when its text was last made */
 	struct wlr_session_lock_surface_v1 *lock_surface;
 	bool lock_rendered; /* drew a locked frame since the lock started */
 	bool gamma_dirty; /* a night-light client changed the gamma ramp */
@@ -192,7 +228,7 @@ struct wz_output_cfg {
 	int transform; /* enum wl_output_transform, -1 = unset */
 	bool has_position;
 	int x, y;
-	int adaptive_sync; /* -1 = unset */
+	int adaptive_sync; /* -1 = unset, 0 no, 1 yes, 2 only for fullscreen windows */
 };
 
 /* What a key binding does ([keys] section, see config.c). */
@@ -202,7 +238,7 @@ enum wz_action {
 	ACT_CLOSE, ACT_MAXIMIZE, ACT_FULLSCREEN, ACT_MINIMIZE,
 	ACT_EXPO, ACT_SCALE, ACT_CYCLE,
 	ACT_WORKSPACE, ACT_MOVE_TO_WORKSPACE, /* arg: index, or WS_PREV/WS_NEXT */
-	ACT_ZOOM_IN, ACT_ZOOM_OUT, ACT_RELOAD, ACT_QUIT,
+	ACT_ZOOM_IN, ACT_ZOOM_OUT, ACT_RELOAD, ACT_HUD, ACT_QUIT,
 };
 #define WS_PREV (-1)
 #define WS_NEXT (-2)
@@ -227,6 +263,7 @@ struct wz_input_cfg {
 struct wz_config {
 	double wob_spring, wob_anchor, wob_friction;
 	double anim_speed; /* multiplier, 1 = default */
+	bool direct_scanout; /* show fullscreen windows without compositing */
 	char *terminal, *launcher;
 	char *path; /* the file that was loaded, if any */
 	struct wl_list outputs; /* wz_output_cfg */
@@ -244,6 +281,7 @@ struct wz_config {
 	int n_bindings;
 	struct { /* [effects] */
 		bool wobbly, cube, cube_reflection, open_close, shadows;
+		bool lowres_faces; /* cube/expo faces at half size while moving */
 	} fx;
 	struct { /* [decorations] */
 		bool server_side; /* preferred mode; clients may still ask for theirs */
@@ -310,6 +348,8 @@ struct wz_server {
 
 	struct timespec last_tick;
 	bool animating;
+	bool hud; /* frame-time overlay (Super+Shift+P) */
+	struct wl_event_source *hud_timer;
 	struct wz_config cfg;
 	const char *config_arg; /* -c FILE, if given */
 	int config_watch_fd, config_watch_wd;
@@ -383,6 +423,12 @@ void server_listen(struct wz_server *server, struct wl_signal *signal,
 	struct wl_listener *listener, wl_notify_func_t notify);
 void spawn(const char *cmd);
 void server_damage(struct wz_server *server);
+/* Asks for frame events without redrawing anything (frame callbacks, ticks). */
+void server_schedule_frame(struct wz_server *server);
+/* Redraws a box given in layout coordinates. */
+void damage_layout_box(struct wz_server *server, const struct wlr_box *box);
+/* A surface committed: redraws what it changed. */
+void damage_surface_commit(struct wz_server *server, struct wlr_surface *surface);
 bool view_visible(struct wz_view *view, int ws);
 struct wz_view *view_from_surface(struct wlr_surface *surface);
 struct wz_view *focused_view(struct wz_server *server);
@@ -496,7 +542,15 @@ bool wobbly_invert(const struct wz_wobbly *wob, double px, double py, double *u,
 /* render.c */
 bool render_init(struct wz_server *server);
 void render_output(struct wz_output *output);
+void render_frame_done(struct wz_output *output); /* a frame with nothing to draw */
+void output_update_vrr(struct wz_output *output, struct wlr_output_state *state);
 void render_output_cleanup(struct wz_output *output);
+void render_finish(struct wz_server *server);
+/* Nothing but the current workspace, unscaled: only damage needs drawing. */
+bool render_is_plain(struct wz_server *server);
+bool render_gpu_timing(void); /* GPU timer queries work */
+void hud_toggle(struct wz_server *server, int on); /* on: 1, 0, or -1 to toggle */
+bool view_on_output_fullscreen(struct wz_output *output, struct wz_view **out);
 bool effects_tick(struct wz_server *server, double dt);
 void scale_layout(struct wz_server *server);
 struct wz_view *scale_view_at(struct wz_server *server, double lx, double ly);

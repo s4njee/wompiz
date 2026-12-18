@@ -40,18 +40,27 @@ static void output_frame(struct wl_listener *listener, void *data) {
 	double dt = (now.tv_sec - s->last_tick.tv_sec) +
 		(now.tv_nsec - s->last_tick.tv_nsec) / 1e9;
 	if (dt > 0.0005) {
+		bool was_animating = s->animating;
 		s->animating = effects_tick(s, clampd(dt, 0, 0.05));
+		if (was_animating && !s->animating) {
+			server_damage(s); /* draw where the animation came to rest */
+		}
 		s->last_tick = now;
 		output_update_surfaces(s);
 		session_tick(s);
 		ipc_frame_tick(s);
 	}
-	/* needs_frame: wlroots wants a commit, e.g. for screencopy */
-	if (!o->dirty && !s->animating && !o->wlr_output->needs_frame) {
-		return;
+	if (s->animating) {
+		wlr_damage_ring_add_whole(&o->damage_ring);
 	}
-	o->dirty = false;
-	render_output(o);
+	/* needs_frame: wlroots wants a commit, e.g. for screencopy */
+	if (!pixman_region32_not_empty(&o->damage_ring.current) &&
+			!o->wlr_output->needs_frame && !o->hud_tick) {
+		o->stats.skipped++;
+		render_frame_done(o); /* answer frame callbacks all the same */
+	} else {
+		render_output(o);
+	}
 	if (s->animating) {
 		wlr_output_schedule_frame(o->wlr_output);
 	}
@@ -60,15 +69,43 @@ static void output_frame(struct wl_listener *listener, void *data) {
 /* software cursors and backend-specific damage */
 static void output_damage(struct wl_listener *listener, void *data) {
 	struct wz_output *o = wl_container_of(listener, o, damage);
-	o->dirty = true;
+	const struct wlr_output_event_damage *e = data;
+	wlr_damage_ring_add(&o->damage_ring, e->damage);
 	wlr_output_schedule_frame(o->wlr_output);
 }
 
 /* wlroots wants a new frame committed (screencopy, backend logic) */
 static void output_needs_frame(struct wl_listener *listener, void *data) {
 	struct wz_output *o = wl_container_of(listener, o, needs_frame);
-	o->dirty = true;
 	wlr_output_schedule_frame(o->wlr_output);
+}
+
+/* adaptive_sync = fullscreen: variable refresh only while a fullscreen
+ * window (a game, a video) covers the output. Goes into the frame's own
+ * commit. */
+void output_update_vrr(struct wz_output *o, struct wlr_output_state *state) {
+	struct wz_output_cfg *oc = config_find_output(&o->server->cfg, o->wlr_output->name);
+	if (!oc || oc->adaptive_sync != 2 || o->vrr_unsupported) {
+		return;
+	}
+	bool want = view_on_output_fullscreen(o, NULL);
+	if (want == o->vrr_on) {
+		return;
+	}
+	struct wlr_output_state test;
+	wlr_output_state_init(&test);
+	wlr_output_state_set_adaptive_sync_enabled(&test, want);
+	bool ok = wlr_output_test_state(o->wlr_output, &test);
+	wlr_output_state_finish(&test);
+	if (!ok) {
+		o->vrr_unsupported = true;
+		wlr_log(WLR_INFO, "output %s: adaptive sync not supported", o->wlr_output->name);
+		return;
+	}
+	wlr_output_state_set_adaptive_sync_enabled(state, want);
+	o->vrr_on = want;
+	wlr_log(WLR_INFO, "output %s: adaptive sync %s", o->wlr_output->name,
+		want ? "on (fullscreen window)" : "off");
 }
 
 static void output_request_state(struct wl_listener *listener, void *data) {
@@ -171,6 +208,10 @@ static void output_destroy(struct wl_listener *listener, void *data) {
 	wl_list_remove(&o->destroy.link);
 	wl_list_remove(&o->damage.link);
 	wl_list_remove(&o->needs_frame.link);
+	wlr_damage_ring_finish(&o->damage_ring);
+	if (o->hud_tex) {
+		wlr_texture_destroy(o->hud_tex);
+	}
 	o->wlr_output->data = NULL;
 	free(o);
 	output_manager_schedule_update(s);
@@ -235,7 +276,8 @@ static bool state_from_config(struct wlr_output *wo, const struct wz_output_cfg 
 		wlr_output_state_set_transform(st, oc->transform);
 	}
 	if (oc && oc->adaptive_sync >= 0) {
-		wlr_output_state_set_adaptive_sync_enabled(st, oc->adaptive_sync);
+		/* "fullscreen" starts off: output_update_vrr turns it on */
+		wlr_output_state_set_adaptive_sync_enabled(st, oc->adaptive_sync == 1);
 	}
 	return true;
 }
@@ -265,6 +307,9 @@ static void server_new_output(struct wl_listener *listener, void *data) {
 	for (int i = 0; i < 4; i++) {
 		wl_list_init(&o->layers[i]);
 	}
+	wlr_damage_ring_init(&o->damage_ring);
+	o->stats.mode = "none";
+	o->face_res = 1;
 	o->frame.notify = output_frame;
 	wl_signal_add(&wo->events.frame, &o->frame);
 	o->request_state.notify = output_request_state;
