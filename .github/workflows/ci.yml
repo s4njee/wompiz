@@ -27,7 +27,7 @@ jobs:
             pango gdk-pixbuf2 json-c ttf-dejavu \
             libxcb xcb-util-wm pixman mesa grim xorg-xwayland
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Configure
         run: meson setup build ${{ matrix.variant.setup }}
@@ -43,7 +43,7 @@ jobs:
 
       - name: Upload test log
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: testlog-${{ matrix.variant.name }}
           path: build/meson-logs/testlog.txt
