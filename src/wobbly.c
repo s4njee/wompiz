@@ -150,3 +150,59 @@ void wobbly_eval(const struct wz_wobbly *wob, double u, double v, float out[2]) 
 	out[0] = x;
 	out[1] = y;
 }
+
+static void bernstein_deriv(double t, double d[4]) {
+	double s = 1 - t;
+	d[0] = -3 * s * s;
+	d[1] = 3 * s * s - 6 * t * s;
+	d[2] = 6 * t * s - 3 * t * t;
+	d[3] = 3 * t * t;
+}
+
+/* Finds the window parameter (u, v) that the patch maps to layout point
+ * (px, py), by Newton's method. Used to hit-test a wobbling window where it
+ * is drawn. Returns false if it does not converge (the point is far
+ * outside the window). */
+bool wobbly_invert(const struct wz_wobbly *wob, double px, double py, double *u,
+		double *v) {
+	/* start from the bilinear guess of the corners' bounding box */
+	const int c00 = 0, c10 = WOB_G - 1, c01 = WOB_G * (WOB_G - 1), c11 = WOB_G * WOB_G - 1;
+	double x0 = (wob->p[c00].x + wob->p[c01].x) / 2, x1 = (wob->p[c10].x + wob->p[c11].x) / 2;
+	double y0 = (wob->p[c00].y + wob->p[c10].y) / 2, y1 = (wob->p[c01].y + wob->p[c11].y) / 2;
+	double uu = fabs(x1 - x0) > 1 ? (px - x0) / (x1 - x0) : 0.5;
+	double vv = fabs(y1 - y0) > 1 ? (py - y0) / (y1 - y0) : 0.5;
+	for (int it = 0; it < 32; it++) {
+		double bu[4], bv[4], du[4], dv[4];
+		bernstein(uu, bu);
+		bernstein(vv, bv);
+		bernstein_deriv(uu, du);
+		bernstein_deriv(vv, dv);
+		double x = 0, y = 0, xu = 0, xv = 0, yu = 0, yv = 0;
+		for (int j = 0; j < 4; j++) {
+			for (int i = 0; i < 4; i++) {
+				double qx = wob->p[j * 4 + i].x, qy = wob->p[j * 4 + i].y;
+				x += bu[i] * bv[j] * qx;
+				y += bu[i] * bv[j] * qy;
+				xu += du[i] * bv[j] * qx;
+				yu += du[i] * bv[j] * qy;
+				xv += bu[i] * dv[j] * qx;
+				yv += bu[i] * dv[j] * qy;
+			}
+		}
+		double fx = x - px, fy = y - py;
+		if (fabs(fx) < 0.01 && fabs(fy) < 0.01) {
+			*u = uu;
+			*v = vv;
+			return true;
+		}
+		double det = xu * yv - xv * yu;
+		if (fabs(det) < 1e-9) {
+			return false;
+		}
+		uu -= (yv * fx - xv * fy) / det;
+		vv -= (-yu * fx + xu * fy) / det;
+		uu = clampd(uu, -2, 3);
+		vv = clampd(vv, -2, 3);
+	}
+	return false;
+}

@@ -1,26 +1,44 @@
 #!/usr/bin/env python3
 """Headless end-to-end tests for wompiz.
 
-Starts wompiz on the wlroots headless backend, drives it through its control
-socket, takes screenshots with grim and checks pixels.  Standard library
-only.  Exits 77 (meson's "skipped") when there is no GPU render node or no
-grim, because wompiz needs GLES2.
+Starts wompiz on the wlroots headless backend and drives it two ways:
+through its control socket, and as a real Wayland client (tests/wl.py) that
+injects input with the virtual pointer/keyboard protocols and exercises the
+desktop protocols (lock screen, taskbar, workspaces, idle, output
+management...). Screenshots come from grim and are checked pixel by pixel.
 
-Usage: headless_test.py WOMPIZ_BINARY SOLID_CLIENT_BINARY
+Standard library only. Exits 77 (meson's "skipped") when there is no GPU
+render node or no grim, because wompiz needs GLES2.
+
+Usage: headless_test.py WOMPIZ_BINARY SOLID_CLIENT_BINARY [TEST_NAME...]
 """
+import ctypes
 import glob
+import mmap
 import os
 import shutil
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
 import time
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import wl  # noqa: E402
+
 SKIP = 77
 W, H = 1280, 720  # headless output size
 RED = (255, 0, 0)
+BLUE = (0, 0, 255)
+GREEN = (0, 255, 0)
+
+# evdev key codes
+KEY_ESC, KEY_TAB, KEY_E, KEY_A, KEY_H = 1, 15, 18, 30, 35
+KEY_LEFTMETA = 125
+BTN_LEFT = 0x110
+MOD_SUPER = 1 << 6  # Mod4 in an xkbcommon keymap
 
 
 class Fail(Exception):
@@ -30,6 +48,10 @@ class Fail(Exception):
 def check(cond, msg):
     if not cond:
         raise Fail(msg)
+
+
+def near(a, b, tol=2):
+    return all(abs(x - y) <= tol for x, y in zip(a, b))
 
 
 class Screenshot:
@@ -60,9 +82,22 @@ class Screenshot:
                 i = row.find(c, i + 1)
         return None if x1 < 0 else (x0, y0, x1 + 1, y1 + 1)
 
+    def fraction(self, pred, step=4, skip=None):
+        """Share of sampled pixels for which pred(rgb) holds; skip is a box
+        (x0, y0, x1, y1) to leave out, e.g. around the cursor."""
+        n = hit = 0
+        for y in range(0, self.h, step):
+            for x in range(0, self.w, step):
+                if skip and skip[0] <= x < skip[2] and skip[1] <= y < skip[3]:
+                    continue
+                n += 1
+                hit += pred(self.get(x, y))
+        return hit / max(n, 1)
+
 
 class Wompiz:
-    def __init__(self, binary, runtime_dir, render_node):
+    def __init__(self, binary, runtime_dir, render_node, config=None):
+        self.runtime_dir = runtime_dir
         self.env = dict(os.environ)
         for var in ("WAYLAND_DISPLAY", "DISPLAY", "WAYLAND_SOCKET"):
             self.env.pop(var, None)
@@ -73,10 +108,18 @@ class Wompiz:
             "WLR_LIBINPUT_NO_DEVICES": "1",
             "WLR_RENDER_DRM_DEVICE": render_node,
             "WOMPIZ_ANIM_SPEED": "4",
+            "WOMPIZ_CONFIG": "",  # never read the user's config
+            "XKB_DEFAULT_LAYOUT": "us",
             "ASAN_OPTIONS": "detect_leaks=0",
         })
+        argv = [binary]
+        if config is not None:
+            path = os.path.join(runtime_dir, "config")
+            with open(path, "w") as f:
+                f.write(config)
+            argv += ["-c", path]
         self.log = open(os.path.join(runtime_dir, "wompiz.log"), "w+")
-        self.proc = subprocess.Popen([binary], env=self.env, stdout=self.log,
+        self.proc = subprocess.Popen(argv, env=self.env, stdout=self.log,
                                      stderr=subprocess.STDOUT)
         self.sock = None
         deadline = time.time() + 15
@@ -109,15 +152,37 @@ class Wompiz:
         check(reply.startswith("ok"), f"'{line}' -> '{reply}'")
         return reply
 
+    def state(self):
+        reply = self.cmd("state")[3:]
+        head, _, focus = reply.partition(" focus=")
+        st = dict(kv.split("=", 1) for kv in head.split())
+        st["focus"] = focus
+        return st
+
     def windows(self):
         n = int(self.cmd("windows").split()[1])
         wins = []
         for _ in range(n):
-            f = self.sock.readline().rstrip("\n").split(" ", 6)
+            f = self.sock.readline().rstrip("\n").split(" ", 7)
             wins.append({"ws": int(f[0]), "x": int(f[1]), "y": int(f[2]),
                          "w": int(f[3]), "h": int(f[4]), "mapped": f[5] == "1",
-                         "title": f[6] if len(f) > 6 else ""})
+                         "flags": f[6], "title": f[7] if len(f) > 7 else ""})
         return wins
+
+    def window(self, title):
+        for w in self.windows():
+            if w["title"] == title:
+                return w
+        raise Fail(f"no window '{title}'")
+
+    def outputs(self):
+        n = int(self.cmd("outputs").split()[1])
+        outs = []
+        for _ in range(n):
+            f = self.sock.readline().split()
+            outs.append({"name": f[0], "box": tuple(map(int, f[1:5])),
+                         "scale": float(f[5]), "transform": f[6], "enabled": f[7] == "1"})
+        return outs
 
     def screenshot(self):
         out = subprocess.run(["grim", "-t", "ppm", "-"], env=self.env,
@@ -139,6 +204,19 @@ class Wompiz:
             time.sleep(0.05)
         raise Fail(f"window '{title}' never mapped")
 
+    def wait(self, cond, what, timeout=5, pump=None):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if pump:
+                pump.pump(0.02)
+            if cond():
+                return
+            time.sleep(0.02)
+        raise Fail(f"timed out waiting for {what}")
+
+    def connect(self):
+        return wl.Connection(wl.protocol_files(), "wayland-0", self.runtime_dir)
+
     def stop(self):
         if self.proc.poll() is None:
             try:
@@ -153,6 +231,105 @@ class Wompiz:
         return self.proc.returncode
 
 
+def xkb_keymap_fd(layout="us"):
+    """An xkb keymap (as a memfd) for the virtual keyboard, via libxkbcommon."""
+    lib = ctypes.CDLL("libxkbcommon.so.0")
+    libc = ctypes.CDLL(None)
+
+    class Names(ctypes.Structure):
+        _fields_ = [(n, ctypes.c_char_p) for n in
+                    ("rules", "model", "layout", "variant", "options")]
+    lib.xkb_context_new.restype = ctypes.c_void_p
+    lib.xkb_keymap_new_from_names.restype = ctypes.c_void_p
+    lib.xkb_keymap_new_from_names.argtypes = [ctypes.c_void_p, ctypes.POINTER(Names),
+                                              ctypes.c_int]
+    lib.xkb_keymap_get_as_string.restype = ctypes.c_void_p
+    lib.xkb_keymap_get_as_string.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    lib.xkb_keymap_unref.argtypes = [ctypes.c_void_p]
+    lib.xkb_context_unref.argtypes = [ctypes.c_void_p]
+    libc.free.argtypes = [ctypes.c_void_p]
+    ctx = lib.xkb_context_new(0)
+    names = Names(layout=layout.encode())
+    km = lib.xkb_keymap_new_from_names(ctx, ctypes.byref(names), 0)
+    ptr = lib.xkb_keymap_get_as_string(km, 1)
+    text = ctypes.string_at(ptr) + b"\0"
+    libc.free(ptr)
+    lib.xkb_keymap_unref(km)
+    lib.xkb_context_unref(ctx)
+    fd = os.memfd_create("keymap")
+    os.write(fd, text)
+    return fd, len(text)
+
+
+class VInput:
+    """Virtual pointer and keyboard, like wtype/ydotool would use."""
+
+    def __init__(self, conn):
+        self.conn = conn
+        self.seat = conn.bind("wl_seat", 7)
+        self.ptr = conn.bind("zwlr_virtual_pointer_manager_v1").create_virtual_pointer(
+            self.seat)
+        self.kbd = conn.bind("zwp_virtual_keyboard_manager_v1").create_virtual_keyboard(
+            self.seat)
+        fd, size = xkb_keymap_fd()
+        self.kbd.keymap(1, fd, size)  # 1 = xkb_v1
+        os.close(fd)
+        self.extent = (W, H)
+        conn.roundtrip()
+
+    def t(self):
+        return int(time.monotonic() * 1000) & 0xffffffff
+
+    def move_to(self, x, y):
+        self.ptr.motion_absolute(self.t(), int(x), int(y), *self.extent)
+        self.ptr.frame()
+        self.conn.roundtrip()
+
+    def move_by(self, dx, dy):
+        self.ptr.motion(self.t(), dx, dy)
+        self.ptr.frame()
+        self.conn.roundtrip()
+
+    def button(self, pressed, btn=BTN_LEFT):
+        self.ptr.button(self.t(), btn, 1 if pressed else 0)
+        self.ptr.frame()
+        self.conn.roundtrip()
+
+    def click(self, x, y):
+        self.move_to(x, y)
+        self.button(True)
+        self.button(False)
+
+    def key(self, code, mods=0):
+        """Taps a key, holding Super (mods=MOD_SUPER) if asked."""
+        if mods:
+            self.kbd.key(self.t(), KEY_LEFTMETA, 1)
+            self.kbd.modifiers(mods, 0, 0, 0)
+        self.kbd.key(self.t(), code, 1)
+        self.kbd.key(self.t(), code, 0)
+        if mods:
+            self.kbd.key(self.t(), KEY_LEFTMETA, 0)
+            self.kbd.modifiers(0, 0, 0, 0)
+        self.conn.roundtrip()
+
+
+class App:
+    """A client with a window, a wl_pointer and a wl_keyboard."""
+
+    def __init__(self, wz):
+        self.conn = wz.connect()
+        self.seat = self.conn.bind("wl_seat", 7)
+        self.pointer = self.seat.get_pointer()
+        self.keyboard = self.seat.get_keyboard()
+        self.win = wl.Window(self.conn, "blue", 300, 200, 0x0000ff, decorations=True)
+        self.frac = self.conn.bind("wp_fractional_scale_manager_v1").get_fractional_scale(
+            self.win.surface)
+        self.conn.roundtrip()
+
+    def keys(self):
+        return [(a["key"], a["state"]) for a in self.keyboard.all("key")]
+
+
 # ------------------------------------------------------------------ tests
 
 def test_wallpaper(wz, ctx):
@@ -163,6 +340,29 @@ def test_wallpaper(wz, ctx):
     black = [(x, y) for y in range(0, H, 2) for x in range(0, W, 2)
              if (x > 64 or y > 64) and shot.get(x, y) == (0, 0, 0)]
     check(not black, f"{len(black)} black wallpaper pixels, first at {black[:3]}")
+
+
+GLOBALS = [
+    "zwlr_output_manager_v1", "zwlr_output_power_manager_v1",
+    "zwp_relative_pointer_manager_v1", "zwp_pointer_constraints_v1",
+    "zwp_pointer_gestures_v1", "zwp_keyboard_shortcuts_inhibit_manager_v1",
+    "zwp_virtual_keyboard_manager_v1", "zwlr_virtual_pointer_manager_v1",
+    "ext_session_lock_manager_v1", "ext_idle_notifier_v1", "zwp_idle_inhibit_manager_v1",
+    "zxdg_decoration_manager_v1", "org_kde_kwin_server_decoration_manager",
+    "zwlr_foreign_toplevel_manager_v1", "ext_foreign_toplevel_list_v1",
+    "ext_workspace_manager_v1", "wp_presentation", "wp_fractional_scale_manager_v1",
+    "wp_content_type_manager_v1", "wp_tearing_control_manager_v1",
+    "ext_image_copy_capture_manager_v1", "ext_output_image_capture_source_manager_v1",
+    "zwlr_gamma_control_manager_v1", "zwlr_screencopy_manager_v1",
+]
+
+
+def test_globals(wz, ctx):
+    ctx["tool"] = tool = wz.connect()
+    missing = [g for g in GLOBALS if not tool.has(g)]
+    check(not missing, f"globals not advertised: {missing}")
+    # virtual devices first, so the seat has a keyboard for the app below
+    ctx["vin"] = VInput(tool)
 
 
 def test_window_placement(wz, ctx):
@@ -214,24 +414,439 @@ def test_workspace_cube(wz, ctx):
     check(wz.screenshot().bbox(RED) == (440, 210, 840, 510), "window not back on workspace 0")
 
 
+def test_client_window(wz, ctx):
+    """A protocol-level client: decorations, output enter."""
+    ctx["app"] = app = App(wz)
+    win = wz.wait_window("blue")
+    check(win["w"] == 300 and win["h"] == 200, f"blue window is {win}")
+    deco = app.win.decoration.last("configure")
+    check(deco and deco["mode"] == 1, f"decoration mode {deco}, want client_side (1)")
+    wz.wait(lambda: app.win.surface.last("enter"), "wl_surface.enter", pump=app.conn)
+    wz.cmd("move 100 100 blue")
+    wz.cmd("idle")
+    check(wz.screenshot().bbox(BLUE) == (100, 100, 400, 300), "blue window not at 100,100")
+
+
+def test_click_focus_and_keys(wz, ctx):
+    app, vin = ctx["app"], ctx["vin"]
+    wz.cmd("activate red")
+    check(wz.state()["focus"] == "red", "activate red did not focus it")
+    vin.click(250, 200)  # middle of blue
+    check(wz.state()["focus"] == "blue", f"click did not focus blue: {wz.state()}")
+    app.conn.pump(0.1)
+    enter = app.pointer.last("enter")
+    check(enter and enter["surface"] is app.win.surface and
+          near((enter["surface_x"], enter["surface_y"]), (150, 100)),
+          f"pointer enter {enter}")
+    vin.key(KEY_A)
+    wz.wait(lambda: (KEY_A, 1) in app.keys(), "key A to reach the window", pump=app.conn)
+    vin.key(KEY_E, MOD_SUPER)
+    check(wz.state()["expo"] == "1", "Super+E (virtual keyboard) did not open expo")
+    vin.key(KEY_ESC)
+    check(wz.state()["expo"] == "0", "Escape did not close expo")
+    wz.cmd("idle")
+
+
+def test_shortcuts_inhibit(wz, ctx):
+    app, vin = ctx["app"], ctx["vin"]
+    mgr = app.conn.bind("zwp_keyboard_shortcuts_inhibit_manager_v1")
+    inh = mgr.inhibit_shortcuts(app.win.surface, app.seat)
+    wz.wait(lambda: inh.last("active") is not None, "inhibitor active", pump=app.conn)
+    before = len(app.keys())
+    vin.key(KEY_E, MOD_SUPER)
+    check(wz.state()["expo"] == "0", "Super+E opened expo despite the inhibitor")
+    wz.wait(lambda: (KEY_E, 1) in app.keys()[before:], "Super+E to reach the app",
+            pump=app.conn)
+    vin.key(KEY_ESC, MOD_SUPER)  # escape hatch: take shortcuts back
+    vin.key(KEY_E, MOD_SUPER)
+    check(wz.state()["expo"] == "1", "Super+E still inhibited after Super+Escape")
+    vin.key(KEY_ESC)
+    inh.destroy()
+    app.conn.roundtrip()
+    wz.cmd("idle")
+
+
+def test_pointer_lock_and_confine(wz, ctx):
+    app, vin = ctx["app"], ctx["vin"]
+    vin.move_to(250, 200)
+    rel = app.conn.bind("zwp_relative_pointer_manager_v1").get_relative_pointer(
+        app.pointer)
+    constraints = app.conn.bind("zwp_pointer_constraints_v1")
+    lock = constraints.lock_pointer(app.win.surface, app.pointer, None, 2)
+    app.win.surface.commit()  # constraint state is applied on commit
+    wz.wait(lambda: lock.last("locked") is not None, "pointer locked", pump=app.conn)
+    vin.move_by(50, 30)
+    app.conn.pump(0.1)
+    motion = rel.last("relative_motion")
+    check(motion and near((motion["dx"], motion["dy"]), (50, 30), 0.01),
+          f"relative motion {motion}")
+    check(wz.state()["cursor"] == "250,200", f"locked cursor moved: {wz.state()}")
+    lock.destroy()
+    app.conn.roundtrip()
+    vin.move_by(10, 0)
+    check(wz.state()["cursor"] == "260,200", f"cursor stuck after unlock: {wz.state()}")
+    confine = constraints.confine_pointer(app.win.surface, app.pointer, None, 2)
+    app.win.surface.commit()
+    wz.wait(lambda: confine.last("confined") is not None, "pointer confined",
+            pump=app.conn)
+    vin.move_by(1000, 0)
+    x = float(wz.state()["cursor"].split(",")[0])
+    check(x < 400, f"confined cursor left the window: x={x}")
+    confine.destroy()
+    app.conn.roundtrip()
+
+
+def test_taskbar_minimize(wz, ctx):
+    tool, vin = ctx["tool"], ctx["vin"]
+    ftm = tool.bind("zwlr_foreign_toplevel_manager_v1")
+    ext = tool.bind("ext_foreign_toplevel_list_v1")
+    tool.roundtrip()
+    tool.pump(0.1)
+
+    def handles(mgr, ev):
+        return {h["toplevel"].last("title")["title"]: h["toplevel"]
+                for h in mgr.all(ev) if h["toplevel"].last("title")}
+    wl_handles = handles(ftm, "toplevel")
+    ext_handles = handles(ext, "toplevel")
+    check({"red", "blue"} <= set(wl_handles), f"wlr taskbar sees {set(wl_handles)}")
+    check({"red", "blue"} <= set(ext_handles), f"ext list sees {set(ext_handles)}")
+
+    blue = wl_handles["blue"]
+    blue.set_minimized()
+    tool.roundtrip()
+    wz.wait(lambda: "m" in wz.window("blue")["flags"], "blue minimized")
+    wz.cmd("idle")
+    check(wz.screenshot().bbox(BLUE) is None, "minimized window still drawn")
+
+    def states():
+        st = blue.last("state")
+        return struct.unpack(f"<{len(st['state']) // 4}I", st["state"]) if st else ()
+    wz.wait(lambda: 1 in states(), "taskbar to see the minimized state", pump=tool)  # 1 = minimized
+    wz.cmd("scale on")
+    wz.cmd("idle")
+    check(wz.screenshot().bbox(BLUE) is not None, "minimized window missing from scale")
+    wz.cmd("scale off")
+    blue.activate(vin.seat)
+    tool.roundtrip()
+    wz.wait(lambda: wz.window("blue")["flags"] == "f", "blue restored and focused")
+    wz.cmd("idle")
+    check(wz.screenshot().bbox(BLUE) == (100, 100, 400, 300), "restored window not drawn")
+    vin.key(KEY_H, MOD_SUPER)
+    check("m" in wz.window("blue")["flags"], "Super+H did not minimize")
+    wz.cmd("activate blue")
+    wz.cmd("idle")
+
+
+def test_workspaces_protocol(wz, ctx):
+    tool = ctx["tool"]
+    mgr = tool.bind("ext_workspace_manager_v1")
+    tool.roundtrip()
+    tool.pump(0.1)
+    ws = {w["workspace"].last("name")["name"]: w["workspace"] for w in mgr.all("workspace")}
+    check(sorted(ws) == ["1", "2", "3", "4"], f"workspaces {sorted(ws)}")
+
+    def active(name):
+        st = ws[name].last("state")
+        return bool(st and st["state"] & 1)
+    check(active("1") and not active("2"), "workspace 1 should be the active one")
+    ws["2"].activate()
+    mgr.commit()
+    tool.roundtrip()
+    wz.wait(lambda: wz.state()["ws"] == "1", "compositor to switch to workspace 2")
+    wz.cmd("idle")
+    wz.wait(lambda: active("2") and not active("1"), "bar to see workspace 2", pump=tool)
+    wz.cmd("workspace 0")
+    wz.cmd("idle")
+
+
+def test_idle(wz, ctx):
+    tool, app, vin = ctx["tool"], ctx["app"], ctx["vin"]
+    notifier = tool.bind("ext_idle_notifier_v1")
+    n = notifier.get_idle_notification(300, vin.seat)
+    wz.wait(lambda: n.last("idled") is not None, "idled after 300 ms", pump=tool)
+    vin.move_by(1, 0)
+    wz.wait(lambda: n.last("resumed") is not None, "resumed on input", pump=tool)
+    n.destroy()
+    inh = app.conn.bind("zwp_idle_inhibit_manager_v1").create_inhibitor(app.win.surface)
+    app.conn.roundtrip()
+    wz.cmd("idle")
+    wz.wait(lambda: wz.state()["idle_inhibited"] == "1", "idle inhibited")
+    n = notifier.get_idle_notification(300, vin.seat)
+    tool.pump(0.8)
+    check(n.last("idled") is None, "went idle while a visible window inhibits it")
+    inh.destroy()
+    app.conn.roundtrip()
+    wz.wait(lambda: n.last("idled") is not None, "idled once the inhibitor is gone",
+            pump=tool)
+    n.destroy()
+    vin.move_by(-1, 0)
+
+
+class Locker:
+    """A lock screen client that fills every output with one colour."""
+
+    def __init__(self, wz, color=0x00ff00):
+        self.conn = c = wz.connect()
+        comp = c.bind("wl_compositor", 4)
+        shm = c.bind("wl_shm")
+        self.seat = c.bind("wl_seat", 7)
+        self.keyboard = self.seat.get_keyboard()
+        self.lock = c.bind("ext_session_lock_manager_v1").lock()
+        self.surfaces = []
+        for out in c.bind_all("wl_output", 4):
+            surf = comp.create_surface()
+            ls = self.lock.get_lock_surface(surf, out)
+
+            def configure(serial, w, h, surf=surf, ls=ls):
+                ls.ack_configure(serial)
+                surf.attach(wl.shm_buffer(c, shm, w, h, color), 0, 0)
+                surf.damage_buffer(0, 0, w, h)
+                surf.commit()
+            ls.on("configure", configure)
+            self.surfaces.append(ls)
+        c.wait_for(lambda: self.lock.last("locked") is not None, what="locked")
+
+
+def test_session_lock(wz, ctx):
+    app, vin = ctx["app"], ctx["vin"]
+    locker = Locker(wz)
+    st = wz.state()
+    check(st["locked"] == "1", f"not locked: {st}")
+    cx, cy = map(float, st["cursor"].split(","))
+    around_cursor = (cx - 40, cy - 40, cx + 64, cy + 64)
+    shot = wz.screenshot()
+    green = shot.fraction(lambda p: p == GREEN, skip=around_cursor)
+    check(green > 0.999, f"lock screen covers only {green:.1%} of the output")
+    before = len(app.keys())
+    vin.key(KEY_E, MOD_SUPER)
+    check(wz.state()["expo"] == "0", "Super+E worked on the lock screen")
+    vin.key(KEY_A)
+    locker.conn.pump(0.1)
+    got = [a["key"] for a in locker.keyboard.all("key")]
+    check(KEY_A in got, f"lock screen did not get the key: {got}")
+    app.conn.pump(0.1)
+    check(len(app.keys()) == before, "a window got keys while locked")
+    locker.lock.unlock_and_destroy()
+    locker.conn.roundtrip()
+    check(wz.state()["locked"] == "0", "unlock did not unlock")
+    wz.cmd("idle")
+    check(wz.screenshot().bbox(BLUE) is not None, "windows not back after unlock")
+    locker.conn.close()
+
+    # a lock client that dies must leave the session locked
+    crashing = Locker(wz)
+    crashing.conn.close()
+    wz.wait(lambda: wz.state()["lock_client"] == "0", "lock client to be gone")
+    check(wz.state()["locked"] == "1", "session unlocked when the locker crashed")
+    wz.cmd("idle")
+    shot = wz.screenshot()
+    check(shot.bbox(RED) is None and shot.bbox(BLUE) is None,
+          "windows visible after the locker crashed")
+    dark_red = shot.fraction(lambda p: p[0] > 80 and p[1] < 30 and p[2] < 30,
+                             skip=around_cursor)
+    check(dark_red > 0.99, f"crashed-lock screen is not red ({dark_red:.1%})")
+    # a new locker can take over and unlock
+    rescue = Locker(wz)
+    rescue.lock.unlock_and_destroy()
+    rescue.conn.roundtrip()
+    check(wz.state()["locked"] == "0", "a new lock client could not unlock")
+    rescue.conn.close()
+    wz.cmd("idle")
+
+
+def test_drag_and_clamp(wz, ctx):
+    vin = ctx["vin"]
+    wz.cmd("activate blue")
+    vin.move_to(250, 150)
+    vin.kbd.key(vin.t(), KEY_LEFTMETA, 1)
+    vin.kbd.modifiers(MOD_SUPER, 0, 0, 0)
+    vin.button(True)
+    for y in range(140, -1, -20):  # drag up past the top edge
+        vin.move_to(250 + (150 - y), y)
+    vin.button(False)
+    vin.kbd.key(vin.t(), KEY_LEFTMETA, 0)
+    vin.kbd.modifiers(0, 0, 0, 0)
+    tool = ctx["tool"]
+    tool.roundtrip()
+    wz.cmd("idle")
+    win = wz.window("blue")
+    check(win["x"] > 150, f"Super+drag did not move the window: {win}")
+    check(win["y"] == 0, f"window not clamped below the top edge: {win}")
+    wz.cmd("move 100 100 blue")
+    wz.cmd("idle")
+
+
+def test_output_scale_transform(wz, ctx):
+    tool, app = ctx["tool"], ctx["app"]
+    wz.cmd("move 20 30 red")
+    mgr = tool.bind("zwlr_output_manager_v1")
+    tool.wait_for(lambda: mgr.last("done"), what="output manager done")
+    head = mgr.last("head")["head"]
+
+    def configure(transform, scale):
+        cfg = mgr.create_configuration(mgr.last("done")["serial"])
+        ch = cfg.enable_head(head)
+        ch.set_transform(transform)
+        ch.set_scale(scale)
+        cfg.apply()
+        tool.wait_for(lambda: cfg.last("succeeded") is not None or
+                      cfg.last("failed") is not None,
+                      what="apply result")
+        check(cfg.last("succeeded") is not None, "output configuration failed")
+        cfg.destroy()
+        wz.cmd("idle")
+        tool.pump(0.1)
+
+    configure(1, 2.0)  # 90 degrees, HiDPI
+    out = wz.outputs()[0]
+    check(out["box"] == (0, 0, 360, 640) and out["scale"] == 2 and out["transform"] == "90",
+          f"output after config: {out}")
+    wz.wait(lambda: app.win.surface.last("preferred_buffer_scale") and
+            app.win.surface.last("preferred_buffer_scale")["factor"] == 2,
+            "preferred buffer scale 2", pump=app.conn)
+    wz.wait(lambda: app.frac.last("preferred_scale") and
+            app.frac.last("preferred_scale")["scale"] == 240,
+            "fractional scale 2.0", pump=app.conn)
+    shot = wz.screenshot()
+    check((shot.w, shot.h) == (720, 1280), f"screenshot {shot.w}x{shot.h}, want 720x1280")
+    for title, color in (("red", RED), ("blue", BLUE)):
+        g = wz.window(title)
+        check(g["x"] + g["w"] > 0 and g["x"] < 360 and 0 <= g["y"] < 640,
+              f"{title} not on the rotated output: {g}")
+    # the topmost window must be drawn exactly where it is, at 2x
+    top = wz.windows()[0]
+    color = BLUE if top["title"] == "blue" else RED
+    want = (max(0, 2 * top["x"]), max(0, 2 * top["y"]),
+            min(720, 2 * (top["x"] + top["w"])), min(1280, 2 * (top["y"] + top["h"])))
+    got = shot.bbox(color)
+    check(got and near(got, want), f"{top['title']} drawn at {got}, want {want}")
+    configure(0, 1.0)
+    out = wz.outputs()[0]
+    check(out["box"] == (0, 0, W, H), f"output not restored: {out}")
+    wz.cmd("move 440 210 red")
+    wz.cmd("move 100 100 blue")
+    wz.cmd("idle")
+
+
+def test_output_power(wz, ctx):
+    tool = ctx["tool"]
+    out = tool.bind_all("wl_output", 4)[0]
+    p = tool.bind("zwlr_output_power_manager_v1").get_output_power(out)
+    tool.wait_for(lambda: p.last("mode"), what="power mode")
+    check(p.last("mode")["mode"] == 1, "output should start powered on")
+    p.set_mode(0)
+    tool.wait_for(lambda: p.last("mode")["mode"] == 0, what="power off")
+    check(not wz.outputs()[0]["enabled"], "output still enabled after DPMS off")
+    p.set_mode(1)
+    tool.wait_for(lambda: p.last("mode")["mode"] == 1, what="power on")
+    check(wz.outputs()[0]["enabled"], "output not back on")
+    wz.cmd("idle")
+    check(wz.screenshot().bbox(RED) == (440, 210, 840, 510), "nothing drawn after DPMS on")
+    p.destroy()
+
+
+def test_hotplug(wz, ctx):
+    wz.cmd("output-add 800 600")
+    outs = wz.outputs()
+    check(len(outs) == 2, f"outputs after hotplug: {outs}")
+    second = outs[1]
+    check(second["box"] == (W, 0, 800, 600), f"new output at {second['box']}")
+    wz.cmd(f"move {W + 200} 200 blue")
+    check(wz.window("blue")["x"] == W + 200, "could not move blue to the new output")
+    wz.cmd(f"output-remove {second['name']}")
+    wz.cmd("idle")
+    b = wz.window("blue")
+    cx, cy = b["x"] + b["w"] / 2, b["y"] + b["h"] / 2
+    check(0 <= cx < W and 0 <= cy < H, f"window lost with the unplugged output: {b}")
+    check(wz.window("red")["x"] == 440, "a window on the remaining output moved")
+    wz.cmd("move 100 100 blue")
+    wz.cmd("idle")
+
+
 def test_close(wz, ctx):
+    ctx["app"].win.destroy()
+    ctx["app"].conn.roundtrip()
     ctx["client"].send_signal(signal.SIGTERM)
     ctx["client"].wait(timeout=5)
     time.sleep(0.1)
     wz.cmd("idle")
-    check(wz.screenshot().bbox(RED, step=2) is None, "closed window still drawn")
+    shot = wz.screenshot()
+    check(shot.bbox(RED, step=2) is None and shot.bbox(BLUE, step=2) is None,
+          "closed window still drawn")
     check(wz.windows() == [], "closed window still listed")
 
 
-TESTS = [test_wallpaper, test_window_placement, test_expo, test_scale,
-         test_workspace_cube, test_close]
+TESTS = [test_wallpaper, test_globals, test_window_placement, test_expo, test_scale,
+         test_workspace_cube, test_client_window, test_click_focus_and_keys,
+         test_shortcuts_inhibit, test_pointer_lock_and_confine, test_taskbar_minimize,
+         test_workspaces_protocol, test_idle, test_session_lock, test_drag_and_clamp,
+         test_output_scale_transform, test_output_power, test_hotplug, test_close]
+
+CONFIG = """
+# exercised by test_config_file
+[general]
+import_environment = no
+[output HEADLESS-1]
+scale = 2
+transform = 180
+[keyboard]
+layout = de
+repeat_rate = 30
+[touchpad]
+tap = no
+[autostart]
+exec = touch {marker}
+[bogus]
+nonsense = 1
+"""
+
+
+def test_config_file(binary, solid, node):
+    """A second compositor started with a config file."""
+    runtime_dir = tempfile.mkdtemp(prefix="wompiz-test-")
+    os.chmod(runtime_dir, 0o700)
+    marker = os.path.join(runtime_dir, "autostart-ran")
+    wz = Wompiz(binary, runtime_dir, node, CONFIG.format(marker=marker))
+    try:
+        out = wz.outputs()[0]
+        check(out["scale"] == 2 and out["transform"] == "180" and
+              out["box"] == (0, 0, 640, 360), f"config not applied to the output: {out}")
+        wz.wait(lambda: os.path.exists(marker), "autostart command to run")
+        client = wz.spawn([solid, "100", "60", "ff0000", "red"])
+        wz.wait_window("red")
+        wz.cmd("move 10 20 red")
+        wz.cmd("idle")
+        shot = wz.screenshot()
+        check((shot.w, shot.h) == (1280, 720), f"screenshot {shot.w}x{shot.h}")
+        got = shot.bbox(RED)
+        check(got and near(got, (20, 40, 220, 160)),
+              f"window drawn at {got} on the flipped HiDPI output, want (20, 40, 220, 160)")
+        client.terminate()
+        client.wait(timeout=5)
+        log = wz.logtext()
+        check("ignoring 'nonsense = 1' in [bogus]" in log,
+              "unknown config keys are not reported")
+    finally:
+        code = wz.stop()
+        log = wz.logtext()
+        shutil.rmtree(runtime_dir, ignore_errors=True)
+    check(code == 0, f"wompiz exited with status {code}")
+    return log
+
+
+def bad_log_lines(log):
+    return [line for line in log.splitlines()
+            if "AddressSanitizer" in line or "runtime error:" in line
+            or "shader compile failed" in line or "shader link failed" in line
+            or "Assertion" in line]
 
 
 def main():
-    if len(sys.argv) != 3:
+    if len(sys.argv) < 3:
         print(__doc__)
         return 2
-    binary, solid = map(os.path.abspath, sys.argv[1:])
+    binary, solid = map(os.path.abspath, sys.argv[1:3])
+    only = set(sys.argv[3:])
     nodes = sorted(glob.glob("/dev/dri/renderD*"))
     node = os.environ.get("WOMPIZ_TEST_RENDER_NODE") or (nodes[0] if nodes else None)
     if not node or not os.access(node, os.R_OK | os.W_OK):
@@ -246,19 +861,25 @@ def main():
     wz = Wompiz(binary, runtime_dir, node)
     ctx = {"solid": solid}
     failed = 0
+    ran = 0
     try:
         for test in TESTS:
+            if only and test.__name__ not in only and test.__name__ not in (
+                    "test_globals", "test_window_placement", "test_client_window"):
+                continue
+            ran += 1
             t0 = time.time()
             try:
                 test(wz, ctx)
-                print(f"PASS {test.__name__} ({time.time() - t0:.1f}s)")
+                print(f"PASS {test.__name__} ({time.time() - t0:.1f}s)", flush=True)
             except Fail as e:
                 failed += 1
-                print(f"FAIL {test.__name__}: {e}")
-            except Exception as e:  # timeouts, broken pipes...
+                print(f"FAIL {test.__name__}: {e}", flush=True)
+            except Exception as e:  # timeouts, broken pipes, protocol errors
                 failed += 1
-                print(f"ERROR {test.__name__}: {type(e).__name__}: {e}")
-                break
+                print(f"ERROR {test.__name__}: {type(e).__name__}: {e}", flush=True)
+                if wz.proc.poll() is not None:
+                    break
     finally:
         if ctx.get("client") and ctx["client"].poll() is None:
             ctx["client"].kill()
@@ -266,9 +887,17 @@ def main():
         log = wz.logtext()
         shutil.rmtree(runtime_dir, ignore_errors=True)
 
-    bad = [l for l in log.splitlines()
-           if "AddressSanitizer" in l or "runtime error:" in l
-           or "shader compile failed" in l or "shader link failed" in l]
+    if not only or "test_config_file" in only:
+        ran += 1
+        t0 = time.time()
+        try:
+            log += test_config_file(binary, solid, node)
+            print(f"PASS test_config_file ({time.time() - t0:.1f}s)")
+        except Exception as e:
+            failed += 1
+            print(f"FAIL test_config_file: {type(e).__name__}: {e}")
+
+    bad = bad_log_lines(log)
     if bad:
         failed += 1
         print("FAIL log contains errors:\n  " + "\n  ".join(bad[:20]))
@@ -278,7 +907,7 @@ def main():
     if failed:
         print("---- wompiz log (tail) ----")
         print("\n".join(log.splitlines()[-40:]))
-    print(f"{len(TESTS)} tests, {failed} failed")
+    print(f"{ran} tests, {failed} failed")
     return 1 if failed else 0
 
 

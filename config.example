@@ -1,0 +1,54 @@
+# wompiz configuration. Copy to ~/.config/wompiz/config and edit.
+# Lines starting with # or ; are comments. Environment variables
+# (WOMPIZ_TERMINAL, WOMPIZ_ANIM_SPEED, ...) override these settings.
+
+[general]
+# terminal = foot
+# launcher = fuzzel
+# animation_speed = 1.0
+# 3-finger swipe turns the cube, 4-finger swipe up/down: expo/scale
+# gestures = yes
+# export WAYLAND_DISPLAY etc. to dbus/systemd for portals:
+# auto = only when started from a TTY/display manager
+# import_environment = auto
+
+[wobbly]
+# spring = 380
+# anchor = 30
+# friction = 7
+
+# One section per monitor, by connector name (see `wompiz` log or
+# `wlr-randr`). [output *] applies to every output without its own section.
+# [output DP-1]
+# mode = 2560x1440@144
+# scale = 1.25
+# transform = normal     ; normal 90 180 270 flipped flipped-90 ...
+# position = 0,0
+# adaptive_sync = no
+# enabled = yes
+
+[keyboard]
+# layout = us,de
+# variant = ,nodeadkeys
+# options = grp:alt_shift_toggle,caps:escape
+# repeat_rate = 25
+# repeat_delay = 600
+
+[touchpad]
+# tap = yes
+# tap_drag = yes
+# natural_scroll = yes
+# disable_while_typing = yes
+# accel_profile = adaptive   ; or flat
+# accel_speed = 0.0          ; -1 .. 1
+# middle_emulation = no
+# left_handed = no
+
+[mouse]
+# accel_profile = flat
+# accel_speed = 0.0
+# natural_scroll = no
+
+[autostart]
+# exec = waybar
+# exec = swayidle -w timeout 300 'swaylock -f' timeout 600 'wlopm --off \*' resume 'wlopm --on \*' before-sleep 'swaylock -f'

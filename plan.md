@@ -69,71 +69,83 @@ AddressSanitizer, plus a short nested run in KDE.
 **Done when:** `meson test -C build` passes locally (✅, on the RX 9070 XT)
 and in CI (pending a remote; GPU tests skip there).
 
-## Phase 1: daily-driver basics
+## Phase 1: daily-driver basics ✅
 
-These make it usable as a real session on your machine.
+These make it usable as a real session on your machine. Everything is
+covered by `tests/headless_test.py` unless it says otherwise.
 
 ### Display
-- [ ] Output configuration: preferred mode, scale, transform and position
-      from config. Apply `wlr_output_state_set_scale` and set transforms.
-- [ ] Rendering that respects scale and transform. Move the per-output
-      projection into one place, and fix the cube and expo for rotated
-      outputs.
-- [ ] `wlr-output-management-v1`, so `wlr-randr` and `kanshi` work.
-- [ ] `wlr-output-power-management-v1` and DPMS on idle.
-- [ ] Hotplug: windows on a removed output move to a remaining one.
+- [x] Output configuration from `[output NAME]` sections: mode, scale,
+      transform, position, adaptive sync, enabled. Falls back to the
+      preferred mode if the configured one fails.
+- [x] Rendering that respects scale and transform. One output projection
+      (`output_proj` in render.c); the cube and expo render upright into
+      FBOs, and only the final blit is rotated.
+- [x] `wlr-output-management-v1` (wlr-randr, kanshi). Windows follow their
+      output when it moves or changes size.
+- [x] `wlr-output-power-management-v1`. DPMS on idle works through
+      `swayidle` + `wlopm`; there is no built-in idle timeout.
+- [x] Hotplug: windows on a removed output move to a remaining one, keeping
+      their relative position.
 
 ### Input
-- [ ] libinput settings from config: tap-to-click, natural scroll, accel
-      profile and speed, disable-while-typing.
-- [ ] Keyboard layout, variant, options and repeat from config, instead of
-      only `XKB_*` env vars.
-- [ ] `pointer-constraints` and `relative-pointer`, which games and 3D apps
-      need.
-- [ ] `keyboard-shortcuts-inhibit`, for VMs and remote desktops.
-- [ ] `virtual-keyboard` and `virtual-pointer`, for wtype, wayvnc and
-      ydotool. This also makes automated input tests possible.
-- [ ] Touchpad gestures (`pointer-gestures`): a 3-finger swipe rotates the
-      cube, and a 4-finger swipe opens expo.
+- [x] libinput settings from `[touchpad]` and `[mouse]`: tap, tap-drag,
+      natural scroll, accel profile and speed, disable-while-typing, middle
+      emulation, left-handed.
+- [x] Keyboard layout, variant, options, model, rules and repeat from
+      `[keyboard]` (`XKB_*` env vars still work as defaults).
+- [x] `pointer-constraints` and `relative-pointer`.
+- [x] `keyboard-shortcuts-inhibit`. Super+Escape takes shortcuts back.
+- [x] `virtual-keyboard` and `virtual-pointer`; the tests use them.
+- [x] Touchpad gestures: 3-finger horizontal swipe rotates the cube (it
+      follows the fingers), 4-finger up opens expo, 4-finger down opens
+      scale or closes an overview. **Not tested on a real touchpad yet.**
 
 ### Session
-- [ ] `ext-session-lock-v1`, so swaylock and hyprlock work.
-- [ ] `ext-idle-notify-v1` and `idle-inhibit`, for swayidle and video
-      players.
-- [ ] `xdg-decoration` with server-side decorations (see Phase 2). Until
-      then, at least advertise client-side mode.
-- [ ] `foreign-toplevel-management` and `ext-foreign-toplevel-list`, for
-      taskbars like waybar's taskbar module.
-- [ ] `ext-workspace-v1`, so bars show the 4 workspaces.
-- [ ] `presentation-time`, `fractional-scale`, `content-type` and
-      `tearing-control`.
-- [ ] Screen sharing through `xdg-desktop-portal-wlr`. Check that
-      screencopy works with it, or add `ext-image-copy-capture`.
-- [ ] Minimize: keep the window but hide it, and restore it from scale,
+- [x] `ext-session-lock-v1`. If the locker crashes the screen goes dark red
+      and stays locked until a new locker unlocks it. Only VT switching
+      works while locked.
+- [x] `ext-idle-notify-v1` and `idle-inhibit` (only inhibitors on visible
+      windows count).
+- [x] `xdg-decoration` and KDE server-decoration, both client-side.
+      Server-side decorations stay in Phase 2.
+- [x] `foreign-toplevel-management` and `ext-foreign-toplevel-list`.
+- [x] `ext-workspace-v1`: the 4 workspaces, activatable from a bar.
+- [x] `presentation-time`, `fractional-scale`, `content-type`,
+      `tearing-control` (fullscreen async page flips), and gamma control.
+- [x] Screen sharing: `ext-image-copy-capture` + the output capture
+      source, `wlr-screencopy`, and `wompiz-portals.conf` choosing
+      `xdg-desktop-portal-wlr`. **Not tested with a real portal session
+      yet.**
+- [x] Minimize (Super+H, taskbar, X11 iconify), restored from scale,
       Alt+Tab or the taskbar.
-- [ ] Autostart commands from config, and `XDG_CURRENT_DESKTOP` plus a
-      systemd/dbus environment import for portals.
+- [x] `[autostart] exec =` commands, `XDG_CURRENT_DESKTOP=wompiz`, and a
+      dbus/systemd environment import when started on a real seat.
 
 ### Correctness
-- [ ] Transform-aware hit testing. Map the cursor back through the same
-      transforms the renderer uses: zoom, scale slot, open animation, and
-      the wobbly mesh (invert by searching the Bézier patch, or hit-test
-      against the deformed grid triangles).
-- [ ] When a window resizes from its top or left edge, keep X11 informed of
-      its position on every commit, not only at the end.
-- [ ] Clamp new and moved windows so their title bar is never off-screen.
+- [x] Transform-aware hit testing: the open animation's scale and the
+      wobbly mesh are inverted (Newton's method on the Bézier patch, with a
+      round-trip unit test). Zoom needed nothing: it is centred on the
+      cursor.
+- [x] X11 windows resized from the top or left edge get their position on
+      every step (checked with `xdotool getwindowgeometry`).
+- [x] New, moved and re-laid-out windows are clamped so the title bar
+      stays reachable.
 - [ ] Verify X11 menus, tooltips and drag-and-drop by hand with GTK and Qt
-      apps under `GDK_BACKEND=x11` and `QT_QPA_PLATFORM=xcb`.
+      apps under `GDK_BACKEND=x11` and `QT_QPA_PLATFORM=xcb`. Needs a
+      person; the headless tests only check mapping, focus, move, resize
+      and minimize.
 
 **Done when:** you can log into wompiz from your display manager and use it
 for a full day, with bar, launcher, lock screen, screenshots, screen
 sharing, a game and an X11 app, without dropping back to KDE.
+**Still to do:** that day itself, on real hardware.
 
 ## Phase 2: configuration and decorations
 
-- [ ] Config file at `~/.config/wompiz/config.toml` (or a simple INI).
-      Include a tiny parser, or use a small dependency like tomlc99.
-      Sections: outputs, input, keybindings, effects, autostart.
+- [x] Config file (INI, `~/.config/wompiz/config`), started in Phase 1:
+      general, wobbly, outputs, keyboard, touchpad, mouse, autostart.
+- [ ] Config sections for keybindings and per-effect settings.
 - [ ] Live reload on file change (inotify) or `wompizctl reload`.
 - [ ] Remappable keybindings: parse `Super+Shift+E = quit` style lines
       into an action table, replacing the hard-coded switch.

@@ -23,7 +23,7 @@ jobs:
         run: |
           pacman -Syu --noconfirm --needed \
             base-devel meson ninja pkgconf git python \
-            wlroots0.20 wayland wayland-protocols libxkbcommon \
+            wlroots0.20 wayland wayland-protocols libxkbcommon libinput \
             libxcb xcb-util-wm pixman mesa grim xorg-xwayland
 
       - uses: actions/checkout@v4

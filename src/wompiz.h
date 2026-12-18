@@ -21,6 +21,10 @@
 #include <wlr/types/wlr_seat.h>
 #include <wlr/types/wlr_xcursor_manager.h>
 #include <wlr/types/wlr_xdg_shell.h>
+#include <wlr/types/wlr_ext_foreign_toplevel_list_v1.h>
+#include <wlr/types/wlr_foreign_toplevel_management_v1.h>
+#include <wlr/types/wlr_session_lock_v1.h>
+#include <wlr/types/wlr_xdg_decoration_v1.h>
 #include <wlr/util/box.h>
 #include <wlr/xwayland.h>
 
@@ -61,8 +65,21 @@ struct wz_view {
 	struct wlr_buffer *snapshot; /* last client buffer, kept for close anim */
 	int snap_w, snap_h;
 
-	bool maximized, fullscreen;
+	bool maximized, fullscreen, minimized;
 	struct wlr_box saved; /* geometry before maximize/fullscreen */
+
+	/* taskbars (wlr-foreign-toplevel) and ext-foreign-toplevel-list */
+	struct wlr_foreign_toplevel_handle_v1 *ftl;
+	struct wlr_ext_foreign_toplevel_handle_v1 *ext_ftl;
+	struct wl_listener ftl_activate, ftl_close, ftl_maximize, ftl_minimize;
+	struct wl_listener ftl_fullscreen;
+	struct wl_listener set_title, set_app_id; /* X11: set_class */
+	struct wlr_xdg_toplevel_decoration_v1 *decoration;
+
+	/* output the window was on before a layout change (output.c) */
+	struct wz_output *fit_from;
+	struct wlr_box fit_old;
+	double fit_cx, fit_cy;
 
 	/* scale (window picker) slot */
 	double slot_x, slot_y, slot_s;
@@ -121,6 +138,9 @@ struct wz_output {
 	struct wlr_box usable; /* box minus exclusive zones */
 	struct wl_list layers[4];
 	bool dirty;
+	struct wlr_session_lock_surface_v1 *lock_surface;
+	bool lock_rendered; /* drew a locked frame since the lock started */
+	bool gamma_dirty; /* a night-light client changed the gamma ramp */
 
 	/* offscreen per-workspace render targets for the cube and expo */
 	GLuint ws_fbo[NUM_WS], ws_tex[NUM_WS];
@@ -136,10 +156,42 @@ struct wz_keyboard {
 	struct wl_listener modifiers, key, destroy;
 };
 
+/* [output NAME] section of the config file. Unset fields are -1 / 0. */
+struct wz_output_cfg {
+	struct wl_list link;
+	char *name; /* connector name, e.g. "DP-1", or "*" for every output */
+	int enabled; /* -1 = unset */
+	int width, height; /* 0 = preferred mode */
+	double refresh; /* Hz, 0 = any */
+	double scale; /* 0 = unset */
+	int transform; /* enum wl_output_transform, -1 = unset */
+	bool has_position;
+	int x, y;
+	int adaptive_sync; /* -1 = unset */
+};
+
+/* [mouse] / [touchpad] sections; -1 / NAN keep the libinput default. */
+struct wz_input_cfg {
+	int tap, tap_drag, natural_scroll, dwt, left_handed, middle_emulation;
+	int accel_profile; /* 0 = flat, 1 = adaptive */
+	double accel_speed; /* -1 .. 1 */
+};
+
 struct wz_config {
 	double wob_spring, wob_anchor, wob_friction;
 	double anim_speed; /* multiplier, 1 = default */
 	char *terminal, *launcher;
+	char *path; /* the file that was loaded, if any */
+	struct wl_list outputs; /* wz_output_cfg */
+	struct wz_input_cfg mouse, touchpad;
+	struct {
+		char *rules, *model, *layout, *variant, *options;
+		int repeat_rate, repeat_delay;
+	} kb;
+	char **autostart;
+	int n_autostart;
+	int import_environment; /* -1 = only when running on a real seat */
+	bool gestures;
 };
 
 struct wz_server {
@@ -171,6 +223,7 @@ struct wz_server {
 	uint32_t resize_edges;
 	double drag_start_x, drag_start_y;
 	struct wz_layer *focused_layer;
+	double ptr_sx, ptr_sy; /* last pointer position on the focused surface */
 
 	/* ---- effect state ---- */
 	int ws; /* current workspace */
@@ -192,6 +245,44 @@ struct wz_server {
 	bool animating;
 	struct wz_config cfg;
 
+	/* ---- protocols (output.c, input.c, session.c) ---- */
+	struct wlr_output_manager_v1 *output_manager;
+	struct wl_event_source *output_update_idle;
+	bool layout_busy; /* suppresses layout_change while we edit the layout */
+	struct wlr_relative_pointer_manager_v1 *relative_pointer;
+	struct wlr_pointer_constraints_v1 *pointer_constraints;
+	struct wlr_pointer_constraint_v1 *active_constraint;
+	struct wlr_pointer_gestures_v1 *gestures;
+	int gesture; /* fingers of a swipe wompiz is handling, 0 = none */
+	double gesture_dx, gesture_dy;
+	struct wlr_keyboard_shortcuts_inhibit_manager_v1 *shortcuts_inhibit;
+	bool shortcuts_inhibit_overridden; /* Super+Escape escape hatch */
+	struct wlr_idle_notifier_v1 *idle_notifier;
+	struct wlr_idle_inhibit_manager_v1 *idle_inhibit;
+	bool idle_inhibited;
+	struct wlr_session_lock_v1 *lock;
+	bool locked, lock_sent;
+	struct wlr_foreign_toplevel_manager_v1 *foreign_toplevels;
+	struct wlr_ext_foreign_toplevel_list_v1 *ext_toplevels;
+	struct wlr_ext_workspace_manager_v1 *workspace_manager;
+	struct wlr_ext_workspace_group_handle_v1 *workspace_group;
+	struct wlr_ext_workspace_handle_v1 *workspace_handles[NUM_WS];
+	int workspace_reported;
+	struct wlr_tearing_control_manager_v1 *tearing;
+	struct wlr_gamma_control_manager_v1 *gamma;
+
+	/* listeners on globals; removed in one go at shutdown */
+	struct wl_listener *global_listeners[64];
+	int n_global_listeners;
+	struct wl_listener layout_change, output_manager_apply, output_manager_test;
+	struct wl_listener output_power_set_mode;
+	struct wl_listener new_virtual_keyboard, new_virtual_pointer, new_constraint;
+	struct wl_listener new_shortcuts_inhibitor, new_idle_inhibitor;
+	struct wl_listener swipe_begin, swipe_update, swipe_end;
+	struct wl_listener pinch_begin, pinch_update, pinch_end, hold_begin, hold_end;
+	struct wl_listener new_lock, lock_new_surface, lock_unlock, lock_destroy;
+	struct wl_listener workspace_commit, new_decoration, set_gamma;
+
 	struct wl_listener new_output, new_input, new_xdg_toplevel, new_xdg_popup;
 	struct wl_listener new_layer_surface, new_surface;
 	struct wl_listener cursor_motion, cursor_motion_absolute, cursor_button;
@@ -203,7 +294,30 @@ struct wz_server {
 };
 
 /* main.c */
+void server_listen(struct wz_server *server, struct wl_signal *signal,
+	struct wl_listener *listener, wl_notify_func_t notify);
+void spawn(const char *cmd);
 void server_damage(struct wz_server *server);
+bool view_visible(struct wz_view *view, int ws);
+struct wz_view *view_from_surface(struct wlr_surface *surface);
+struct wz_view *focused_view(struct wz_server *server);
+struct wz_view *top_view(struct wz_server *server);
+void focus_top(struct wz_server *server);
+void keyboard_enter(struct wz_server *server, struct wlr_surface *surface);
+void view_close(struct wz_view *view);
+void view_toggle_maximize(struct wz_view *view);
+void view_set_fullscreen(struct wz_view *view, bool fullscreen);
+void view_set_minimized(struct wz_view *view, bool minimized);
+void view_activate(struct wz_view *view);
+struct wlr_box view_geo(struct wz_view *view);
+void view_clamp(struct wz_view *view);
+void view_move(struct wz_view *view, double x, double y);
+void views_fit_outputs(struct wz_server *server);
+void view_evacuate(struct wz_view *view, struct wz_output *dest, double dx, double dy);
+void process_motion(struct wz_server *server, uint32_t time);
+void cube_drag_end(struct wz_server *server);
+void arrange_layers(struct wz_output *output);
+void cancel_modes(struct wz_server *server);
 struct wz_output *output_at(struct wz_server *server, double lx, double ly);
 void view_focus(struct wz_view *view);
 int view_width(struct wz_view *view);
@@ -216,6 +330,40 @@ void workspace_switch(struct wz_server *server, int ws, struct wz_view *carry);
 void wz_expo_toggle(struct wz_server *server);
 void wz_scale_toggle(struct wz_server *server);
 bool wz_keybinding(struct wz_server *server, uint32_t sym, uint32_t mods);
+
+/* config.c */
+void config_load(struct wz_config *config, const char *path);
+struct wz_output_cfg *config_find_output(struct wz_config *config, const char *name);
+
+/* output.c */
+void output_init(struct wz_server *server);
+void output_update_surfaces(struct wz_server *server);
+void output_manager_schedule_update(struct wz_server *server);
+bool output_add_headless(struct wz_server *server, int width, int height);
+bool output_remove(struct wz_server *server, const char *name);
+int output_transform_parse(const char *s);
+const char *output_transform_name(int transform);
+
+/* input.c */
+void input_init(struct wz_server *server);
+void input_notify_activity(struct wz_server *server);
+bool input_shortcuts_inhibited(struct wz_server *server);
+void input_pointer_focus_changed(struct wz_server *server);
+bool input_constrain_motion(struct wz_server *server, double *dx, double *dy);
+void input_relative_motion(struct wz_server *server, uint32_t time_msec,
+	double dx, double dy, double udx, double udy);
+
+/* session.c */
+void session_init(struct wz_server *server);
+void session_start(struct wz_server *server);
+void session_lock_output_rendered(struct wz_output *output);
+struct wlr_surface *session_lock_surface_at(struct wz_server *server, double lx,
+	double ly, double *sx, double *sy);
+void session_tick(struct wz_server *server);
+void toplevel_map(struct wz_view *view);
+void toplevel_unmap(struct wz_view *view);
+void toplevel_update_state(struct wz_view *view);
+void decoration_view_initialized(struct wz_view *view);
 
 /* ipc.c */
 void ipc_init(struct wz_server *server, const char *wayland_display);
@@ -231,6 +379,8 @@ void wobbly_release(struct wz_wobbly *wob);
 bool wobbly_step(struct wz_wobbly *wob, const struct wz_config *cfg, double dt,
 	double x, double y, double w, double h);
 void wobbly_eval(const struct wz_wobbly *wob, double u, double v, float out[2]);
+bool wobbly_invert(const struct wz_wobbly *wob, double px, double py, double *u,
+	double *v);
 
 /* render.c */
 bool render_init(struct wz_server *server);
@@ -239,6 +389,7 @@ void render_output_cleanup(struct wz_output *output);
 bool effects_tick(struct wz_server *server, double dt);
 void scale_layout(struct wz_server *server);
 struct wz_view *scale_view_at(struct wz_server *server, double lx, double ly);
+double view_open_scale(struct wz_view *view);
 int expo_ws_at(struct wz_server *server, struct wz_output *o, double lx,
 	double ly, double *wx, double *wy);
 

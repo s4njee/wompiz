@@ -11,7 +11,17 @@
  *   workspace N             go to workspace N (0-based), rotating the cube
  *   rotate left|right       rotate the cube one face
  *   zoom F                  screen zoom factor (1 = off)
- *   windows                 "ok N" then N lines: ws x y w h mapped title
+ *   windows                 "ok N" then N lines: ws x y w h mapped flags title
+ *                           (flags: f focused, m minimized, M maximized,
+ *                           F fullscreen, - none)
+ *   state                   "ok key=value ...": ws expo scale locked zoom
+ *                           cursor idle_inhibited, and focus=TITLE last
+ *   move X Y TITLE          put a window's top-left corner at X,Y
+ *   minimize TITLE / activate TITLE
+ *   warp X Y                move the cursor
+ *   outputs                 "ok N" then: name x y w h scale transform enabled
+ *   output-add W H          add a virtual output (headless backend only)
+ *   output-remove NAME      unplug an output
  *   idle                    replies once no animation is running
  *   quit                    exit the compositor
  */
@@ -82,6 +92,21 @@ static double on_off(const char *arg, double current) {
 	return !strcmp(arg, "on") ? 1 : 0;
 }
 
+static const char *title_of(struct wz_view *v) {
+	const char *t = v->xdg ? v->xdg->title : v->xw->title;
+	return t ? t : "";
+}
+
+static struct wz_view *find_view(const char *title) {
+	struct wz_view *v;
+	wl_list_for_each(v, &ipc.server->views, link) {
+		if (v->mapped && title && !strcmp(title_of(v), title)) {
+			return v;
+		}
+	}
+	return NULL;
+}
+
 static void list_windows(struct ipc_client *c) {
 	struct wz_server *s = ipc.server;
 	int n = 0;
@@ -90,18 +115,61 @@ static void list_windows(struct ipc_client *c) {
 		n++;
 	}
 	reply(c, "ok %d", n);
+	struct wz_view *focus = focused_view(s);
 	wl_list_for_each(v, &s->views, link) {
 		struct wlr_box g = view_local_geo(v);
-		const char *title = v->xdg ? v->xdg->title : v->xw->title;
-		reply(c, "%d %d %d %d %d %d %s", v->ws, (int)v->x + g.x, (int)v->y + g.y,
-			g.width, g.height, v->mapped, title ? title : "");
+		char flags[8], *f = flags;
+		if (v == focus) {
+			*f++ = 'f';
+		}
+		if (v->minimized) {
+			*f++ = 'm';
+		}
+		if (v->maximized) {
+			*f++ = 'M';
+		}
+		if (v->fullscreen) {
+			*f++ = 'F';
+		}
+		if (f == flags) {
+			*f++ = '-';
+		}
+		*f = '\0';
+		reply(c, "%d %d %d %d %d %d %s %s", v->ws, (int)v->x + g.x, (int)v->y + g.y,
+			g.width, g.height, v->mapped, flags, title_of(v));
 	}
+}
+
+static void list_outputs(struct ipc_client *c) {
+	struct wz_server *s = ipc.server;
+	reply(c, "ok %d", wl_list_length(&s->outputs));
+	struct wz_output *o;
+	wl_list_for_each(o, &s->outputs, link) {
+		struct wlr_output *wo = o->wlr_output;
+		reply(c, "%s %d %d %d %d %.2f %s %d", wo->name, o->box.x, o->box.y,
+			o->box.width, o->box.height, wo->scale,
+			output_transform_name(wo->transform), wo->enabled);
+	}
+}
+
+/* The rest of the line after the first n words. */
+static char *rest_after(char *line_copy, int n) {
+	char *p = line_copy;
+	for (int i = 0; i < n && p; i++) {
+		p += strspn(p, " \t");
+		p += strcspn(p, " \t");
+	}
+	return p ? p + strspn(p, " \t") : NULL;
 }
 
 static void run_command(struct ipc_client *c, char *line) {
 	struct wz_server *s = ipc.server;
-	char *cmd = strtok(line, " \t\r");
-	char *arg = strtok(NULL, " \t\r");
+	line[strcspn(line, "\r")] = '\0';
+	char copy[1024];
+	snprintf(copy, sizeof(copy), "%s", line);
+	char *cmd = strtok(line, " \t");
+	char *arg = strtok(NULL, " \t");
+	char *arg2 = strtok(NULL, " \t");
 	if (!cmd) {
 		reply(c, "error empty command");
 		return;
@@ -124,6 +192,48 @@ static void run_command(struct ipc_client *c, char *line) {
 	} else if (!strcmp(cmd, "windows")) {
 		list_windows(c);
 		return;
+	} else if (!strcmp(cmd, "outputs")) {
+		list_outputs(c);
+		return;
+	} else if (!strcmp(cmd, "state")) {
+		struct wz_view *f = focused_view(s);
+		reply(c, "ok ws=%d expo=%d scale=%d locked=%d lock_client=%d zoom=%.2f "
+			"cursor=%.0f,%.0f idle_inhibited=%d focus=%s", s->ws,
+			s->expo_target > 0, s->scale_target > 0, s->locked, s->lock != NULL,
+			s->zoom_target, s->cursor->x, s->cursor->y, s->idle_inhibited,
+			f ? title_of(f) : "");
+		return;
+	} else if (!strcmp(cmd, "move") && arg && arg2) {
+		struct wz_view *v = find_view(rest_after(copy, 3));
+		if (!v) {
+			reply(c, "error no such window");
+			return;
+		}
+		view_move(v, atof(arg), atof(arg2));
+	} else if (!strcmp(cmd, "minimize") || !strcmp(cmd, "activate")) {
+		struct wz_view *v = find_view(rest_after(copy, 1));
+		if (!v) {
+			reply(c, "error no such window");
+			return;
+		}
+		if (cmd[0] == 'm') {
+			view_set_minimized(v, true);
+		} else {
+			view_activate(v);
+		}
+	} else if (!strcmp(cmd, "warp") && arg && arg2) {
+		wlr_cursor_warp(s->cursor, NULL, atof(arg), atof(arg2));
+		process_motion(s, 0);
+	} else if (!strcmp(cmd, "output-add") && arg && arg2) {
+		if (!output_add_headless(s, atoi(arg), atoi(arg2))) {
+			reply(c, "error only possible on the headless backend");
+			return;
+		}
+	} else if (!strcmp(cmd, "output-remove") && arg) {
+		if (!output_remove(s, arg)) {
+			reply(c, "error no such output");
+			return;
+		}
 	} else if (!strcmp(cmd, "idle")) {
 		c->waiting_idle = true;
 		c->idle_after = ipc.tick_count + 1;

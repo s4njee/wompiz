@@ -20,11 +20,14 @@ xcb = dependency('xcb')
 xcb_icccm = dependency('xcb-icccm')
 glesv2 = dependency('glesv2')
 pixman = dependency('pixman-1')
+libinput = dependency('libinput')
 math = cc.find_library('m')
 
 scanner = find_program('wayland-scanner')
+# server headers that wlroots' own headers include
 protocols = [
   'protocols/wlr-layer-shell-unstable-v1.xml',
+  'protocols/wlr-output-power-management-unstable-v1.xml',
 ]
 proto_src = []
 foreach p : protocols
@@ -36,12 +39,19 @@ foreach p : protocols
 endforeach
 
 wompiz = executable('wompiz',
-  ['src/main.c', 'src/render.c', 'src/wobbly.c', 'src/ipc.c'] + proto_src,
-  dependencies: [wlroots, wayland_server, xkbcommon, glesv2, pixman, xcb, xcb_icccm, math],
+  ['src/main.c', 'src/render.c', 'src/wobbly.c', 'src/ipc.c', 'src/config.c',
+   'src/output.c', 'src/input.c', 'src/session.c'] + proto_src,
+  dependencies: [wlroots, wayland_server, xkbcommon, glesv2, pixman, xcb, xcb_icccm,
+    libinput, math],
   install: true)
 
 install_data('wompiz.desktop',
   install_dir: get_option('datadir') / 'wayland-sessions')
+# which xdg-desktop-portal backends to use (screen sharing via -wlr)
+install_data('wompiz-portals.conf',
+  install_dir: get_option('datadir') / 'xdg-desktop-portal')
+install_data('config.example',
+  install_dir: get_option('datadir') / 'doc' / 'wompiz')
 
 if get_option('tests')
   subdir('tests')

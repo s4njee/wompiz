@@ -5,7 +5,10 @@
  *
  * Coordinates: everything is drawn in layout coordinates with y pointing
  * down. wlroots buffers store their top row first, so an orthographic
- * projection that maps y=top to NDC -1 gives an upright image.
+ * projection that maps y=top to NDC -1 gives an upright image. The output's
+ * scale needs nothing extra (the logical box is stretched over the whole
+ * buffer); its transform (rotated or flipped panels) is one more matrix,
+ * applied last.
  */
 #include <math.h>
 #ifndef M_PI
@@ -18,6 +21,11 @@
 #include <wlr/render/gles2.h>
 #include <wlr/render/pass.h>
 #include <wlr/types/wlr_buffer.h>
+#include <wlr/types/wlr_gamma_control_v1.h>
+#include <wlr/util/transform.h>
+#include <wlr/types/wlr_presentation_time.h>
+#include <wlr/types/wlr_session_lock_v1.h>
+#include <wlr/types/wlr_tearing_control_v1.h>
 #include <wlr/util/log.h>
 #include "wompiz.h"
 
@@ -33,6 +41,10 @@ static struct {
 	struct prog rgba, rgbx, ext, shadow, wall, color;
 	bool have_ext;
 } gl;
+
+/* the output being drawn, and its transform matrix */
+static struct wlr_output *cur_output;
+static float cur_otx[16];
 
 /* ------------------------------------------------------------------ math */
 
@@ -106,6 +118,25 @@ static void m_ortho_box(mat4 m, const struct wlr_box *b) {
 	m[13] = -1.0f - m[5] * b->y;
 }
 
+/* NDC of the output as the user sees it -> NDC of its buffer. */
+static void m_output_transform(mat4 m, enum wl_output_transform t) {
+	enum wl_output_transform inv = wlr_output_transform_invert(t);
+	const struct wlr_fbox p[3] = { { 0, 0, 0, 0 }, { 1, 0, 0, 0 }, { 0, 1, 0, 0 } };
+	struct wlr_fbox q[3];
+	for (int i = 0; i < 3; i++) {
+		wlr_fbox_transform(&q[i], &p[i], inv, 1, 1);
+	}
+	double bx = q[1].x - q[0].x, by = q[1].y - q[0].y;
+	double cx = q[2].x - q[0].x, cy = q[2].y - q[0].y;
+	m_ident(m);
+	m[0] = bx;
+	m[1] = by;
+	m[4] = cx;
+	m[5] = cy;
+	m[12] = 2 * q[0].x - 1 + bx + cx;
+	m[13] = 2 * q[0].y - 1 + by + cy;
+}
+
 static void m_perspective(mat4 m, float fovy_deg, float aspect, float n, float f) {
 	float t = 1.0f / tanf(fovy_deg * M_PI / 360);
 	memset(m, 0, sizeof(mat4));
@@ -114,6 +145,13 @@ static void m_perspective(mat4 m, float fovy_deg, float aspect, float n, float f
 	m[10] = (f + n) / (n - f);
 	m[11] = -1;
 	m[14] = 2 * f * n / (n - f);
+}
+
+/* Layout coordinates -> the buffer of output o, transform included. */
+static void output_proj(mat4 out, struct wz_output *o) {
+	mat4 ortho;
+	m_ortho_box(ortho, &o->box);
+	m_mul(out, cur_otx, ortho);
 }
 
 static double ease(double t) {
@@ -488,6 +526,9 @@ static void draw_surface_iter(struct wlr_surface *surface, int sx, int sy, void 
 	if (!tex) {
 		return;
 	}
+	if (cur_output) {
+		wlr_presentation_surface_textured_on_output(surface, cur_output);
+	}
 	struct wlr_fbox src;
 	wlr_surface_get_buffer_source_box(surface, &src);
 	draw_texture(tex, ctx->mvp, &ctx->d, sx, sy, surface->current.width,
@@ -504,6 +545,10 @@ static void centre_transform(mat4 out, const mat4 base, double ox, double oy,
 	m_translate(out, -ox, -oy, 0);
 }
 
+double view_open_scale(struct wz_view *v) {
+	return 0.85 + 0.15 * ease(v->open_t);
+}
+
 static void render_view(struct wz_server *s, struct wz_view *v, const mat4 proj,
 		bool in_scale) {
 	struct wlr_surface *surface = view_surface(v);
@@ -518,6 +563,9 @@ static void render_view(struct wz_server *s, struct wz_view *v, const mat4 proj,
 	double e = ease(v->open_t);
 	double scale = 0.85 + 0.15 * e, tx = cx, ty = cy;
 	float alpha = v->opacity * e, dim = 1;
+	if (v->minimized) {
+		alpha *= ease(s->scale_t); /* only shown in scale, faded in */
+	}
 	if (in_scale) {
 		double se = ease(s->scale_t);
 		scale *= lerp(1, v->slot_s, se);
@@ -588,9 +636,11 @@ static void render_ws(struct wz_output *o, int ws, const mat4 proj, bool live) {
 	struct wz_view *top = NULL;
 	struct wz_view *v;
 	wl_list_for_each_reverse(v, &s->views, link) {
-		if (v->mapped && v->ws == ws) {
+		if (v->mapped && v->ws == ws && (!v->minimized || in_scale)) {
 			render_view(s, v, proj, in_scale);
-			top = v;
+			if (!v->minimized) {
+				top = v;
+			}
 		}
 	}
 	struct wz_ghost *g;
@@ -649,13 +699,17 @@ void render_output_cleanup(struct wz_output *o) {
 	o->fbo_w = o->fbo_h = 0;
 }
 
+/* Each workspace is drawn upright (no output transform) into a texture
+ * the size of the output as the user sees it. */
 static void render_faces(struct wz_output *o, GLint target_fb, int pw, int ph) {
-	ensure_fbos(o, pw, ph);
+	int tw, th;
+	wlr_output_transformed_resolution(o->wlr_output, &tw, &th);
+	ensure_fbos(o, tw, th);
 	mat4 proj;
 	m_ortho_box(proj, &o->box);
 	for (int i = 0; i < NUM_WS; i++) {
 		glBindFramebuffer(GL_FRAMEBUFFER, o->ws_fbo[i]);
-		glViewport(0, 0, pw, ph);
+		glViewport(0, 0, tw, th);
 		glClearColor(0, 0, 0, 1);
 		glClear(GL_COLOR_BUFFER_BIT);
 		render_ws(o, i, proj, false);
@@ -784,7 +838,7 @@ static void render_cube(struct wz_output *o) {
 	float dist = W / 2 + d0 + z * W * 1.15f;
 
 	mat4 flat_bg;
-	m_ortho_box(flat_bg, &o->box);
+	output_proj(flat_bg, o);
 	draw_wallpaper(flat_bg, 4, o->box.x, o->box.y, o->box.width, o->box.height, 1);
 
 	mat4 proj, flip, view;
@@ -792,6 +846,7 @@ static void render_cube(struct wz_output *o) {
 	m_ident(flip);
 	flip[5] = -1; /* world y-up -> our y-down framebuffer */
 	m_mul(proj, flip, proj);
+	m_mul(proj, cur_otx, proj);
 
 	m_ident(view);
 	m_translate(view, 0, 0, -dist);
@@ -856,7 +911,7 @@ static void render_expo(struct wz_output *o) {
 	double S, Ox, Oy, W = o->box.width, H = o->box.height, G = W * EXPO_GAP_FRAC;
 	expo_transform(s, o, &S, &Ox, &Oy);
 	mat4 proj;
-	m_ortho_box(proj, &o->box);
+	output_proj(proj, o);
 	draw_wallpaper(proj, 4, o->box.x, o->box.y, W, H, 1);
 	double e = ease(s->expo_t);
 	for (int i = 0; i < NUM_WS; i++) {
@@ -997,6 +1052,9 @@ static void send_frame_done(struct wz_output *o, bool all_ws) {
 	struct wz_server *s = o->server;
 	struct timespec now;
 	clock_gettime(CLOCK_MONOTONIC, &now);
+	if (o->lock_surface) {
+		wlr_surface_for_each_surface(o->lock_surface->surface, frame_done_iter, &now);
+	}
 	struct wz_view *v;
 	wl_list_for_each(v, &s->views, link) {
 		if (v->mapped && (all_ws || v->ws == s->ws)) {
@@ -1019,21 +1077,65 @@ static void send_frame_done(struct wz_output *o, bool all_ws) {
 	}
 }
 
+/* While locked only the lock surface is drawn. Without a lock client (it
+ * crashed) the screen stays red so nothing behind it can be seen. */
+static void render_locked(struct wz_output *o) {
+	mat4 proj;
+	output_proj(proj, o);
+	struct wlr_session_lock_surface_v1 *ls = o->lock_surface;
+	if (ls && ls->surface->mapped) {
+		struct surf_ctx ctx = { .mvp = proj, .d = { .x = o->box.x, .y = o->box.y },
+			.alpha = 1, .dim = 1 };
+		wlr_surface_for_each_surface(ls->surface, draw_surface_iter, &ctx);
+	} else if (!o->server->lock) {
+		draw_color_rect(proj, o->box.x, o->box.y, o->box.width, o->box.height,
+			0.45, 0.02, 0.02, 1);
+	}
+}
+
+/* Lets a fullscreen game ask for tearing (async page flips). */
+static void maybe_tear(struct wz_output *o, struct wlr_output_state *state) {
+	struct wz_server *s = o->server;
+	struct wz_view *top = top_view(s);
+	if (!top || !top->fullscreen || s->locked) {
+		return;
+	}
+	struct wlr_box g = view_geo(top);
+	if (!wlr_box_contains_point(&o->box, g.x + g.width / 2.0, g.y + g.height / 2.0)) {
+		return;
+	}
+	if (wlr_tearing_control_manager_v1_surface_hint_from_surface(s->tearing,
+			view_surface(top)) == WP_TEARING_CONTROL_V1_PRESENTATION_HINT_ASYNC) {
+		state->tearing_page_flip = true;
+		if (!wlr_output_test_state(o->wlr_output, state)) {
+			state->tearing_page_flip = false;
+		}
+	}
+}
+
 void render_output(struct wz_output *o) {
 	struct wz_server *s = o->server;
 	struct wlr_output *wo = o->wlr_output;
 	struct wlr_output_state state;
 	wlr_output_state_init(&state);
+	struct wlr_gamma_control_v1 *gamma = NULL;
+	if (o->gamma_dirty) {
+		gamma = wlr_gamma_control_manager_v1_get_control(s->gamma, wo);
+		wlr_gamma_control_v1_apply(gamma, &state);
+	}
 	struct wlr_render_pass *pass = wlr_output_begin_render_pass(wo, &state, NULL);
 	if (!pass) {
 		wlr_output_state_finish(&state);
 		return;
 	}
-	bool cube = s->cube_zoom > 0 || s->cube_held || s->cube_pitch != 0 ||
-		s->cube_angle != s->cube_angle_target;
-	bool expo = s->expo_t > 0;
+	bool locked = s->locked;
+	bool cube = !locked && (s->cube_zoom > 0 || s->cube_held || s->cube_pitch != 0 ||
+		s->cube_angle != s->cube_angle_target);
+	bool expo = !locked && s->expo_t > 0;
 
 	if (ensure_programs(s)) {
+		cur_output = wo;
+		m_output_transform(cur_otx, wo->transform);
 		GLint fb = 0;
 		glGetIntegerv(GL_FRAMEBUFFER_BINDING, &fb);
 		int pw = wo->width, ph = wo->height;
@@ -1046,7 +1148,10 @@ void render_output(struct wz_output *o) {
 		glBindBuffer(GL_ARRAY_BUFFER, 0);
 		glClearColor(0, 0, 0, 1);
 
-		if (expo || cube) {
+		if (locked) {
+			glClear(GL_COLOR_BUFFER_BIT);
+			render_locked(o);
+		} else if (expo || cube) {
 			render_faces(o, fb, pw, ph);
 			glClear(GL_COLOR_BUFFER_BIT);
 			if (expo) {
@@ -1057,7 +1162,7 @@ void render_output(struct wz_output *o) {
 		} else {
 			glClear(GL_COLOR_BUFFER_BIT);
 			mat4 proj;
-			m_ortho_box(proj, &o->box);
+			output_proj(proj, o);
 			if (s->zoom > 1.0001) {
 				double cx = clampd(s->cursor->x, o->box.x, o->box.x + o->box.width);
 				double cy = clampd(s->cursor->y, o->box.y, o->box.y + o->box.height);
@@ -1073,6 +1178,7 @@ void render_output(struct wz_output *o) {
 		glActiveTexture(GL_TEXTURE0);
 		glBindTexture(GL_TEXTURE_2D, 0);
 		glViewport(0, 0, pw, ph);
+		cur_output = NULL;
 	}
 
 	wlr_output_add_software_cursors_to_render_pass(wo, pass, NULL);
@@ -1080,7 +1186,19 @@ void render_output(struct wz_output *o) {
 		wlr_output_state_finish(&state);
 		return;
 	}
-	wlr_output_commit_state(wo, &state);
+	if (!locked && !expo && !cube) {
+		maybe_tear(o, &state);
+	}
+	bool ok = wlr_output_commit_state(wo, &state);
 	wlr_output_state_finish(&state);
+	if (o->gamma_dirty) {
+		o->gamma_dirty = false;
+		if (!ok && gamma) {
+			wlr_gamma_control_v1_send_failed_and_destroy(gamma);
+		}
+	}
+	if (ok && locked) {
+		session_lock_output_rendered(o);
+	}
 	send_frame_done(o, expo || cube);
 }

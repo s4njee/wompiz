@@ -89,11 +89,44 @@ static void test_stable_with_big_dt(void) {
 	}
 }
 
+/* Hit testing: inverting the deformed patch must give back the window
+ * point that was drawn there, mid-wobble. */
+static void test_invert_round_trip(void) {
+	struct wz_wobbly w = { 0 };
+	wobbly_grab(&w, 100, 50, 400, 300, 0, 0);
+	wobbly_set_pin(&w, w.pin_x + 180, w.pin_y + 90);
+	for (int i = 0; i < 6; i++) { /* mid-swing: strongly bent */
+		wobbly_step(&w, &cfg, 1.0 / 60, 100, 50, 400, 300);
+	}
+	int bad = 0;
+	for (double u = 0.05; u < 1; u += 0.1) {
+		for (double v = 0.05; v < 1; v += 0.1) {
+			float p[2];
+			wobbly_eval(&w, u, v, p);
+			double iu, iv;
+			bool ok = wobbly_invert(&w, p[0], p[1], &iu, &iv);
+			if (!ok || fabs(iu - u) > 1e-3 || fabs(iv - v) > 1e-3) {
+				if (bad++ < 3) {
+					CHECK(false, "invert(eval(%.2f, %.2f)) = %d (%.4f, %.4f)", u, v,
+						ok, iu, iv);
+				}
+			}
+		}
+	}
+	CHECK(bad == 0, "%d of 100 points did not round-trip", bad);
+	/* a point outside the window maps outside [0, 1] */
+	double iu, iv;
+	if (wobbly_invert(&w, -5000, -5000, &iu, &iv)) {
+		CHECK(iu < 0 || iv < 0, "far-away point inside the window: %f %f", iu, iv);
+	}
+}
+
 int main(void) {
 	test_rest_is_identity();
 	test_drag_lags();
 	test_settles();
 	test_stable_with_big_dt();
+	test_invert_round_trip();
 	if (failures) {
 		fprintf(stderr, "%d failure(s)\n", failures);
 		return 1;
