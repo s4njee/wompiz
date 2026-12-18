@@ -1,0 +1,4 @@
+build*/
+*.png
+*.ppm
+__pycache__/

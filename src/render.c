@@ -1,0 +1,1086 @@
+/*
+ * All drawing. wompiz does not use the wlroots scene graph: it draws every
+ * surface itself with GLES2 so windows can be deformed (wobbly), put on the
+ * faces of a cube, shrunk into a workspace wall and so on.
+ *
+ * Coordinates: everything is drawn in layout coordinates with y pointing
+ * down. wlroots buffers store their top row first, so an orthographic
+ * projection that maps y=top to NDC -1 gives an upright image.
+ */
+#include <math.h>
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+#include <stdlib.h>
+#include <string.h>
+#include <GLES2/gl2.h>
+#include <GLES2/gl2ext.h>
+#include <wlr/render/gles2.h>
+#include <wlr/render/pass.h>
+#include <wlr/types/wlr_buffer.h>
+#include <wlr/util/log.h>
+#include "wompiz.h"
+
+_Static_assert(WOB_G == 4, "bezier evaluation assumes a 4x4 grid");
+
+struct prog {
+	GLuint id;
+	GLint pos, uv, mvp, tex, alpha, dim;
+	GLint size, radius, color, c1, c2, c3, seed;
+};
+
+static struct {
+	struct prog rgba, rgbx, ext, shadow, wall, color;
+	bool have_ext;
+} gl;
+
+/* ------------------------------------------------------------------ math */
+
+typedef float mat4[16]; /* column major */
+
+static void m_ident(mat4 m) {
+	memset(m, 0, sizeof(mat4));
+	m[0] = m[5] = m[10] = m[15] = 1;
+}
+
+static void m_mul(mat4 out, const mat4 a, const mat4 b) {
+	mat4 r;
+	for (int c = 0; c < 4; c++) {
+		for (int row = 0; row < 4; row++) {
+			float s = 0;
+			for (int k = 0; k < 4; k++) {
+				s += a[k * 4 + row] * b[c * 4 + k];
+			}
+			r[c * 4 + row] = s;
+		}
+	}
+	memcpy(out, r, sizeof(mat4));
+}
+
+static void m_translate(mat4 m, float x, float y, float z) {
+	mat4 t;
+	m_ident(t);
+	t[12] = x;
+	t[13] = y;
+	t[14] = z;
+	m_mul(m, m, t);
+}
+
+static void m_scale(mat4 m, float x, float y, float z) {
+	mat4 t;
+	m_ident(t);
+	t[0] = x;
+	t[5] = y;
+	t[10] = z;
+	m_mul(m, m, t);
+}
+
+static void m_rot_y(mat4 m, float deg) {
+	float a = deg * M_PI / 180, c = cosf(a), s = sinf(a);
+	mat4 t;
+	m_ident(t);
+	t[0] = c;
+	t[8] = s;
+	t[2] = -s;
+	t[10] = c;
+	m_mul(m, m, t);
+}
+
+static void m_rot_x(mat4 m, float deg) {
+	float a = deg * M_PI / 180, c = cosf(a), s = sinf(a);
+	mat4 t;
+	m_ident(t);
+	t[5] = c;
+	t[9] = -s;
+	t[6] = s;
+	t[10] = c;
+	m_mul(m, m, t);
+}
+
+/* Maps the layout box onto NDC, y down. */
+static void m_ortho_box(mat4 m, const struct wlr_box *b) {
+	m_ident(m);
+	m[0] = 2.0f / b->width;
+	m[5] = 2.0f / b->height;
+	m[12] = -1.0f - m[0] * b->x;
+	m[13] = -1.0f - m[5] * b->y;
+}
+
+static void m_perspective(mat4 m, float fovy_deg, float aspect, float n, float f) {
+	float t = 1.0f / tanf(fovy_deg * M_PI / 360);
+	memset(m, 0, sizeof(mat4));
+	m[0] = t / aspect;
+	m[5] = t;
+	m[10] = (f + n) / (n - f);
+	m[11] = -1;
+	m[14] = 2 * f * n / (n - f);
+}
+
+static double ease(double t) {
+	t = clampd(t, 0, 1);
+	return 1 - (1 - t) * (1 - t) * (1 - t);
+}
+
+static double lerp(double a, double b, double t) {
+	return a + (b - a) * t;
+}
+
+/* --------------------------------------------------------------- shaders */
+
+static const char *vs_src =
+	"attribute vec3 a_pos;\n"
+	"attribute vec2 a_uv;\n"
+	"uniform mat4 u_mvp;\n"
+	"varying vec2 v_uv;\n"
+	"void main() {\n"
+	"  v_uv = a_uv;\n"
+	"  gl_Position = u_mvp * vec4(a_pos, 1.0);\n"
+	"}\n";
+
+#define FS_TEX(ext, sampler, fixalpha) \
+	ext \
+	"precision mediump float;\n" \
+	"varying vec2 v_uv;\n" \
+	"uniform " sampler " u_tex;\n" \
+	"uniform float u_alpha;\n" \
+	"uniform float u_dim;\n" \
+	"void main() {\n" \
+	"  vec4 c = texture2D(u_tex, v_uv);\n" \
+	fixalpha \
+	"  gl_FragColor = vec4(c.rgb * u_dim, c.a) * u_alpha;\n" \
+	"}\n"
+
+static const char *fs_rgba = FS_TEX("", "sampler2D", "");
+static const char *fs_rgbx = FS_TEX("", "sampler2D", "  c.a = 1.0;\n");
+static const char *fs_ext = FS_TEX("#extension GL_OES_EGL_image_external : require\n",
+	"samplerExternalOES", "");
+
+/* Soft drop shadow of a rounded rectangle; v_uv is in window pixels. */
+static const char *fs_shadow =
+	"precision mediump float;\n"
+	"varying vec2 v_uv;\n"
+	"uniform vec2 u_size;\n"
+	"uniform float u_radius;\n"
+	"uniform float u_alpha;\n"
+	"void main() {\n"
+	"  vec2 h = u_size * 0.5;\n"
+	"  vec2 q = abs(v_uv - h) - h + vec2(8.0);\n"
+	"  float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - 8.0;\n"
+	"  float a = 1.0 - smoothstep(-u_radius * 0.5, u_radius, d);\n"
+	"  gl_FragColor = vec4(0.0, 0.0, 0.0, a * a * u_alpha);\n"
+	"}\n";
+
+/* Procedural wallpaper: a soft aurora over a vertical gradient. */
+static const char *fs_wall =
+	"#ifdef GL_FRAGMENT_PRECISION_HIGH\nprecision highp float;\n#else\nprecision mediump float;\n#endif\n"
+	"varying vec2 v_uv;\n"
+	"uniform vec3 u_c1;\n"
+	"uniform vec3 u_c2;\n"
+	"uniform vec3 u_c3;\n"
+	"uniform float u_seed;\n"
+	"uniform float u_alpha;\n"
+	"void main() {\n"
+	"  vec2 p = v_uv;\n"
+	"  vec3 col = mix(u_c1, u_c2, smoothstep(0.0, 1.0, p.y));\n"
+	"  float w = 0.0;\n"
+	"  for (int i = 0; i < 3; i++) {\n"
+	"    float fi = float(i);\n"
+	"    float y = 0.38 + 0.12 * fi + 0.07 * sin(p.x * (3.0 + fi) + u_seed * (1.0 + fi));\n"
+	"    w += exp(-pow((p.y - y) * (9.0 - 2.0 * fi), 2.0)) * (0.55 - 0.12 * fi);\n"
+	"  }\n"
+	"  col += u_c3 * w;\n"
+	"  vec2 g = p - vec2(0.78, 0.22);\n"
+	"  col += u_c3 * 0.25 * exp(-dot(g, g) * 10.0);\n"
+	"  vec2 v = p - 0.5;\n"
+	"  col *= 1.0 - 0.6 * dot(v, v);\n"
+	/* dither away the 8-bit banding of the smooth gradients (interleaved
+	 * gradient noise: a sin() hash breaks on large coordinates on some GPUs) */
+	"  float n = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));\n"
+	"  col += (n - 0.5) / 255.0;\n"
+	"  gl_FragColor = vec4(col, 1.0) * u_alpha;\n"
+	"}\n";
+
+static const char *fs_color =
+	"precision mediump float;\n"
+	"uniform vec4 u_color;\n"
+	"void main() {\n"
+	"  gl_FragColor = u_color;\n"
+	"}\n";
+
+static GLuint compile(GLenum type, const char *src) {
+	GLuint s = glCreateShader(type);
+	glShaderSource(s, 1, &src, NULL);
+	glCompileShader(s);
+	GLint ok;
+	glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
+	if (!ok) {
+		char log[1024];
+		glGetShaderInfoLog(s, sizeof(log), NULL, log);
+		wlr_log(WLR_ERROR, "shader compile failed: %s", log);
+		glDeleteShader(s);
+		return 0;
+	}
+	return s;
+}
+
+static bool link_prog(struct prog *p, const char *fs) {
+	GLuint v = compile(GL_VERTEX_SHADER, vs_src);
+	GLuint f = compile(GL_FRAGMENT_SHADER, fs);
+	if (!v || !f) {
+		return false;
+	}
+	p->id = glCreateProgram();
+	glAttachShader(p->id, v);
+	glAttachShader(p->id, f);
+	glLinkProgram(p->id);
+	glDeleteShader(v);
+	glDeleteShader(f);
+	GLint ok;
+	glGetProgramiv(p->id, GL_LINK_STATUS, &ok);
+	if (!ok) {
+		wlr_log(WLR_ERROR, "shader link failed");
+		return false;
+	}
+	p->pos = glGetAttribLocation(p->id, "a_pos");
+	p->uv = glGetAttribLocation(p->id, "a_uv");
+	p->mvp = glGetUniformLocation(p->id, "u_mvp");
+	p->tex = glGetUniformLocation(p->id, "u_tex");
+	p->alpha = glGetUniformLocation(p->id, "u_alpha");
+	p->dim = glGetUniformLocation(p->id, "u_dim");
+	p->size = glGetUniformLocation(p->id, "u_size");
+	p->radius = glGetUniformLocation(p->id, "u_radius");
+	p->color = glGetUniformLocation(p->id, "u_color");
+	p->c1 = glGetUniformLocation(p->id, "u_c1");
+	p->c2 = glGetUniformLocation(p->id, "u_c2");
+	p->c3 = glGetUniformLocation(p->id, "u_c3");
+	p->seed = glGetUniformLocation(p->id, "u_seed");
+	return true;
+}
+
+/* Shaders are compiled lazily on the first frame, inside a render pass, so
+ * the renderer's EGL context is current. */
+static bool ensure_programs(struct wz_server *server) {
+	static int state = 0; /* 0 = not tried, 1 = ok, -1 = failed */
+	if (state != 0) {
+		return state > 0;
+	}
+	state = -1;
+	if (!link_prog(&gl.rgba, fs_rgba) || !link_prog(&gl.rgbx, fs_rgbx) ||
+			!link_prog(&gl.shadow, fs_shadow) || !link_prog(&gl.wall, fs_wall) ||
+			!link_prog(&gl.color, fs_color)) {
+		return false;
+	}
+	gl.have_ext = wlr_gles2_renderer_check_ext(server->renderer,
+			"GL_OES_EGL_image_external") && link_prog(&gl.ext, fs_ext);
+	state = 1;
+	return true;
+}
+
+bool render_init(struct wz_server *server) {
+	if (!wlr_renderer_is_gles2(server->renderer)) {
+		wlr_log(WLR_ERROR, "wompiz needs the GLES2 renderer (WLR_RENDERER=gles2)");
+		return false;
+	}
+	return true;
+}
+
+/* ------------------------------------------------------------ primitives */
+
+#define MAX_SUB 24
+static float vbuf[MAX_SUB * MAX_SUB * 6 * 5];
+
+static void use_prog(struct prog *p, const mat4 mvp) {
+	glUseProgram(p->id);
+	glUniformMatrix4fv(p->mvp, 1, GL_FALSE, mvp);
+}
+
+static void draw_verts(struct prog *p, int count) {
+	glVertexAttribPointer(p->pos, 3, GL_FLOAT, GL_FALSE, 5 * sizeof(float), vbuf);
+	glEnableVertexAttribArray(p->pos);
+	if (p->uv >= 0) {
+		glVertexAttribPointer(p->uv, 2, GL_FLOAT, GL_FALSE, 5 * sizeof(float), vbuf + 3);
+		glEnableVertexAttribArray(p->uv);
+	}
+	glDrawArrays(GL_TRIANGLES, 0, count);
+	glDisableVertexAttribArray(p->pos);
+	if (p->uv >= 0) {
+		glDisableVertexAttribArray(p->uv);
+	}
+}
+
+/* A flat 3D quad given its four corners (tl, tr, bl, br). */
+static void draw_quad3(struct prog *p, const float c[4][3], float u0, float v0,
+		float u1, float v1) {
+	const int order[6] = { 0, 1, 2, 2, 1, 3 };
+	const float uv[4][2] = { { u0, v0 }, { u1, v0 }, { u0, v1 }, { u1, v1 } };
+	for (int i = 0; i < 6; i++) {
+		float *v = vbuf + i * 5;
+		v[0] = c[order[i]][0];
+		v[1] = c[order[i]][1];
+		v[2] = c[order[i]][2];
+		v[3] = uv[order[i]][0];
+		v[4] = uv[order[i]][1];
+	}
+	draw_verts(p, 6);
+}
+
+static void draw_rect(struct prog *p, double x, double y, double w, double h,
+		float u0, float v0, float u1, float v1) {
+	const float c[4][3] = { { x, y, 0 }, { x + w, y, 0 }, { x, y + h, 0 },
+		{ x + w, y + h, 0 } };
+	draw_quad3(p, c, u0, v0, u1, v1);
+}
+
+/* Window deformation: maps window-local points to layout coordinates. */
+struct deform {
+	const struct wz_wobbly *wob; /* NULL: rigid */
+	double x, y, w, h;
+};
+
+static void deform_pt(const struct deform *d, double lx, double ly, float out[2]) {
+	if (d->wob && d->wob->active) {
+		wobbly_eval(d->wob, lx / d->w, ly / d->h, out);
+	} else {
+		out[0] = d->x + lx;
+		out[1] = d->y + ly;
+	}
+}
+
+/* Draws the window-local rect (lx, ly, w, h) through the deformation as an
+ * n x n grid, with uv interpolated between (u0, v0) and (u1, v1). */
+static void draw_mesh(struct prog *p, const struct deform *d, double lx, double ly,
+		double w, double h, float u0, float v0, float u1, float v1) {
+	int n = 1;
+	if (d->wob && d->wob->active) {
+		n = (int)clampd(fmax(w, h) / 48.0, 3, MAX_SUB);
+	}
+	float pts[(MAX_SUB + 1) * (MAX_SUB + 1)][4];
+	for (int j = 0; j <= n; j++) {
+		for (int i = 0; i <= n; i++) {
+			float *q = pts[j * (n + 1) + i];
+			deform_pt(d, lx + w * i / n, ly + h * j / n, q);
+			q[2] = u0 + (u1 - u0) * i / n;
+			q[3] = v0 + (v1 - v0) * j / n;
+		}
+	}
+	int k = 0;
+	for (int j = 0; j < n; j++) {
+		for (int i = 0; i < n; i++) {
+			int idx[6] = { j * (n + 1) + i, j * (n + 1) + i + 1, (j + 1) * (n + 1) + i,
+				(j + 1) * (n + 1) + i, j * (n + 1) + i + 1, (j + 1) * (n + 1) + i + 1 };
+			for (int t = 0; t < 6; t++) {
+				float *v = vbuf + k++ * 5;
+				float *q = pts[idx[t]];
+				v[0] = q[0];
+				v[1] = q[1];
+				v[2] = 0;
+				v[3] = q[2];
+				v[4] = q[3];
+			}
+		}
+	}
+	draw_verts(p, k);
+}
+
+static struct prog *bind_texture(struct wlr_texture *tex) {
+	struct wlr_gles2_texture_attribs a;
+	wlr_gles2_texture_get_attribs(tex, &a);
+	struct prog *p;
+	if (a.target == GL_TEXTURE_EXTERNAL_OES) {
+		if (!gl.have_ext) {
+			return NULL;
+		}
+		p = &gl.ext;
+	} else {
+		p = a.has_alpha ? &gl.rgba : &gl.rgbx;
+	}
+	glActiveTexture(GL_TEXTURE0);
+	glBindTexture(a.target, a.tex);
+	glTexParameteri(a.target, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+	glTexParameteri(a.target, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+	glTexParameteri(a.target, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+	glTexParameteri(a.target, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+	return p;
+}
+
+static void draw_texture(struct wlr_texture *tex, const mat4 mvp,
+		const struct deform *d, double lx, double ly, double w, double h,
+		const struct wlr_fbox *src, float alpha, float dim) {
+	struct prog *p = bind_texture(tex);
+	if (!p) {
+		return;
+	}
+	use_prog(p, mvp);
+	glUniform1i(p->tex, 0);
+	glUniform1f(p->alpha, alpha);
+	glUniform1f(p->dim, dim);
+	float u0 = 0, v0 = 0, u1 = 1, v1 = 1;
+	if (src && src->width > 0 && src->height > 0) {
+		u0 = src->x / tex->width;
+		v0 = src->y / tex->height;
+		u1 = (src->x + src->width) / tex->width;
+		v1 = (src->y + src->height) / tex->height;
+	}
+	draw_mesh(p, d, lx, ly, w, h, u0, v0, u1, v1);
+}
+
+static void draw_color_rect(const mat4 mvp, double x, double y, double w, double h,
+		float r, float g, float b, float a) {
+	use_prog(&gl.color, mvp);
+	glUniform4f(gl.color.color, r * a, g * a, b * a, a);
+	draw_rect(&gl.color, x, y, w, h, 0, 0, 1, 1);
+}
+
+static void draw_frame_rect(const mat4 mvp, double x, double y, double w, double h,
+		double t, float r, float g, float b, float a) {
+	draw_color_rect(mvp, x - t, y - t, w + 2 * t, t, r, g, b, a);
+	draw_color_rect(mvp, x - t, y + h, w + 2 * t, t, r, g, b, a);
+	draw_color_rect(mvp, x - t, y, t, h, r, g, b, a);
+	draw_color_rect(mvp, x + w, y, t, h, r, g, b, a);
+}
+
+static void draw_shadow(const mat4 mvp, const struct deform *d, struct wlr_box geo,
+		float alpha) {
+	const double r = 28, off = 8;
+	use_prog(&gl.shadow, mvp);
+	glUniform2f(gl.shadow.size, geo.width, geo.height);
+	glUniform1f(gl.shadow.radius, r);
+	glUniform1f(gl.shadow.alpha, 0.55f * alpha);
+	struct deform sd = *d;
+	sd.y += off;
+	/* uv carries window pixels relative to the geometry box */
+	draw_mesh(&gl.shadow, &sd, geo.x - r, geo.y - r + off, geo.width + 2 * r,
+		geo.height + 2 * r, -r, -r, geo.width + r, geo.height + r);
+}
+
+/* Wallpaper colours per workspace: top, bottom, glow. */
+static const float palettes[][3][3] = {
+	{ { 0.05, 0.10, 0.22 }, { 0.02, 0.03, 0.08 }, { 0.10, 0.65, 0.75 } },
+	{ { 0.18, 0.06, 0.24 }, { 0.04, 0.02, 0.08 }, { 0.80, 0.25, 0.70 } },
+	{ { 0.04, 0.17, 0.13 }, { 0.01, 0.05, 0.05 }, { 0.30, 0.85, 0.45 } },
+	{ { 0.24, 0.10, 0.04 }, { 0.07, 0.02, 0.03 }, { 0.95, 0.55, 0.15 } },
+	{ { 0.02, 0.02, 0.04 }, { 0.00, 0.00, 0.00 }, { 0.20, 0.25, 0.45 } }, /* space */
+};
+
+static void draw_wallpaper(const mat4 mvp, int pal, double x, double y, double w,
+		double h, float alpha) {
+	const float (*c)[3] = palettes[pal];
+	use_prog(&gl.wall, mvp);
+	glUniform3fv(gl.wall.c1, 1, c[0]);
+	glUniform3fv(gl.wall.c2, 1, c[1]);
+	glUniform3fv(gl.wall.c3, 1, c[2]);
+	glUniform1f(gl.wall.seed, pal * 1.7f);
+	glUniform1f(gl.wall.alpha, alpha);
+	draw_rect(&gl.wall, x, y, w, h, 0, 0, 1, 1);
+}
+
+/* ------------------------------------------------------------ surfaces */
+
+struct surf_ctx {
+	const float *mvp;
+	struct deform d;
+	float alpha, dim;
+};
+
+static void draw_surface_iter(struct wlr_surface *surface, int sx, int sy, void *data) {
+	struct surf_ctx *ctx = data;
+	struct wlr_texture *tex = wlr_surface_get_texture(surface);
+	if (!tex) {
+		return;
+	}
+	struct wlr_fbox src;
+	wlr_surface_get_buffer_source_box(surface, &src);
+	draw_texture(tex, ctx->mvp, &ctx->d, sx, sy, surface->current.width,
+		surface->current.height, &src, ctx->alpha, ctx->dim);
+}
+
+/* Transform applied around the window centre: scale by s, then move the
+ * centre to (cx, cy). */
+static void centre_transform(mat4 out, const mat4 base, double ox, double oy,
+		double s, double cx, double cy) {
+	memcpy(out, base, sizeof(mat4));
+	m_translate(out, cx, cy, 0);
+	m_scale(out, s, s, 1);
+	m_translate(out, -ox, -oy, 0);
+}
+
+static void render_view(struct wz_server *s, struct wz_view *v, const mat4 proj,
+		bool in_scale) {
+	struct wlr_surface *surface = view_surface(v);
+	if (!surface) {
+		return;
+	}
+	double w = surface->current.width, h = surface->current.height;
+	if (w <= 0 || h <= 0) {
+		return;
+	}
+	double cx = v->x + w / 2, cy = v->y + h / 2;
+	double e = ease(v->open_t);
+	double scale = 0.85 + 0.15 * e, tx = cx, ty = cy;
+	float alpha = v->opacity * e, dim = 1;
+	if (in_scale) {
+		double se = ease(s->scale_t);
+		scale *= lerp(1, v->slot_s, se);
+		tx = lerp(cx, v->slot_x, se);
+		ty = lerp(cy, v->slot_y, se);
+		if (s->scale_hover && s->scale_hover != v) {
+			dim = lerp(1, 0.7, se);
+		}
+	}
+	mat4 mvp;
+	centre_transform(mvp, proj, cx, cy, scale, tx, ty);
+
+	struct deform d = { .wob = &v->wob, .x = v->x, .y = v->y, .w = w, .h = h };
+	struct wlr_box geo = view_local_geo(v);
+	/* clients that draw their own shadows (CSD) have a geometry inset */
+	bool own_shadow = geo.x > 0 || geo.y > 0;
+	if (!v->fullscreen && !own_shadow) {
+		if (geo.width <= 0 || geo.height <= 0) {
+			geo = (struct wlr_box){ 0, 0, w, h };
+		}
+		draw_shadow(mvp, &d, geo, alpha);
+	}
+	struct surf_ctx ctx = { .mvp = mvp, .d = d, .alpha = alpha, .dim = dim };
+	view_for_each_surface(v, draw_surface_iter, &ctx);
+
+	if (in_scale && s->scale_hover == v && s->scale_t > 0.5) {
+		float a = ease(s->scale_t);
+		draw_frame_rect(mvp, geo.x + v->x, geo.y + v->y,
+			geo.width ? geo.width : w, geo.height ? geo.height : h,
+			4 / fmax(scale, 0.05), 0.35, 0.65, 1.0, a);
+	}
+}
+
+static void render_ghost(struct wz_ghost *g, const mat4 proj) {
+	struct wlr_client_buffer *cb = wlr_client_buffer_get(g->buffer);
+	if (!cb || !cb->texture) {
+		return;
+	}
+	double e = ease(g->t);
+	mat4 mvp;
+	double cx = g->x + g->w / 2.0, cy = g->y + g->h / 2.0;
+	centre_transform(mvp, proj, cx, cy, 1 - 0.2 * e, cx, cy + 30 * e);
+	struct deform d = { .wob = &g->wob, .x = g->x, .y = g->y, .w = g->w, .h = g->h };
+	draw_texture(cb->texture, mvp, &d, 0, 0, g->w, g->h, NULL,
+		g->opacity * (1 - e), 1 - 0.3 * e);
+}
+
+static void render_layer(struct wz_output *o, int layer, const mat4 proj) {
+	struct wz_layer *l;
+	wl_list_for_each_reverse(l, &o->layers[layer], link) {
+		if (!l->mapped) {
+			continue;
+		}
+		struct surf_ctx ctx = { .mvp = proj, .d = { .x = l->x, .y = l->y },
+			.alpha = 1, .dim = 1 };
+		wlr_layer_surface_v1_for_each_surface(l->ls, draw_surface_iter, &ctx);
+	}
+}
+
+/* Draws one workspace as seen on output o. */
+static void render_ws(struct wz_output *o, int ws, const mat4 proj, bool live) {
+	struct wz_server *s = o->server;
+	draw_wallpaper(proj, ws % 4, o->box.x, o->box.y, o->box.width, o->box.height, 1);
+	render_layer(o, ZWLR_LAYER_SHELL_V1_LAYER_BACKGROUND, proj);
+	render_layer(o, ZWLR_LAYER_SHELL_V1_LAYER_BOTTOM, proj);
+
+	bool in_scale = live && s->scale_t > 0.001 && ws == s->ws;
+	struct wz_view *top = NULL;
+	struct wz_view *v;
+	wl_list_for_each_reverse(v, &s->views, link) {
+		if (v->mapped && v->ws == ws) {
+			render_view(s, v, proj, in_scale);
+			top = v;
+		}
+	}
+	struct wz_ghost *g;
+	wl_list_for_each(g, &s->ghosts, link) {
+		if (g->ws == ws) {
+			render_ghost(g, proj);
+		}
+	}
+	if (!top || !top->fullscreen) {
+		render_layer(o, ZWLR_LAYER_SHELL_V1_LAYER_TOP, proj);
+	}
+	struct wz_unmanaged *u;
+	wl_list_for_each_reverse(u, &s->unmanaged, link) {
+		if (u->mapped && u->ws == ws && u->xw->surface) {
+			struct surf_ctx ctx = { .mvp = proj,
+				.d = { .x = u->xw->x, .y = u->xw->y }, .alpha = 1, .dim = 1 };
+			wlr_surface_for_each_surface(u->xw->surface, draw_surface_iter, &ctx);
+		}
+	}
+	render_layer(o, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, proj);
+}
+
+/* ------------------------------------------------------- offscreen faces */
+
+static void ensure_fbos(struct wz_output *o, int w, int h) {
+	if (o->fbo_w == w && o->fbo_h == h && o->ws_fbo[0]) {
+		return;
+	}
+	render_output_cleanup(o);
+	glGenTextures(NUM_WS, o->ws_tex);
+	glGenFramebuffers(NUM_WS, o->ws_fbo);
+	for (int i = 0; i < NUM_WS; i++) {
+		glBindTexture(GL_TEXTURE_2D, o->ws_tex[i]);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA,
+			GL_UNSIGNED_BYTE, NULL);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+		glBindFramebuffer(GL_FRAMEBUFFER, o->ws_fbo[i]);
+		glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+			GL_TEXTURE_2D, o->ws_tex[i], 0);
+	}
+	glBindTexture(GL_TEXTURE_2D, 0);
+	o->fbo_w = w;
+	o->fbo_h = h;
+}
+
+void render_output_cleanup(struct wz_output *o) {
+	if (o->ws_fbo[0]) {
+		glDeleteFramebuffers(NUM_WS, o->ws_fbo);
+		glDeleteTextures(NUM_WS, o->ws_tex);
+	}
+	memset(o->ws_fbo, 0, sizeof(o->ws_fbo));
+	memset(o->ws_tex, 0, sizeof(o->ws_tex));
+	o->fbo_w = o->fbo_h = 0;
+}
+
+static void render_faces(struct wz_output *o, GLint target_fb, int pw, int ph) {
+	ensure_fbos(o, pw, ph);
+	mat4 proj;
+	m_ortho_box(proj, &o->box);
+	for (int i = 0; i < NUM_WS; i++) {
+		glBindFramebuffer(GL_FRAMEBUFFER, o->ws_fbo[i]);
+		glViewport(0, 0, pw, ph);
+		glClearColor(0, 0, 0, 1);
+		glClear(GL_COLOR_BUFFER_BIT);
+		render_ws(o, i, proj, false);
+	}
+	glBindFramebuffer(GL_FRAMEBUFFER, target_fb);
+	glViewport(0, 0, pw, ph);
+}
+
+static void draw_face_tex(GLuint tex, const mat4 mvp, const float c[4][3],
+		float alpha, float dim) {
+	glActiveTexture(GL_TEXTURE0);
+	glBindTexture(GL_TEXTURE_2D, tex);
+	use_prog(&gl.rgba, mvp);
+	glUniform1i(gl.rgba.tex, 0);
+	glUniform1f(gl.rgba.alpha, alpha);
+	glUniform1f(gl.rgba.dim, dim);
+	draw_quad3(&gl.rgba, c, 0, 0, 1, 1);
+}
+
+/* ------------------------------------------------------------------ cube */
+
+struct face {
+	float c[4][3]; /* tl tr bl br in cube space */
+	float n[3];
+	int ws; /* -1 = cap */
+	float depth;
+};
+
+static int face_cmp(const void *a, const void *b) {
+	const struct face *fa = a, *fb = b;
+	return fa->depth < fb->depth ? -1 : fa->depth > fb->depth;
+}
+
+static void transform_pt(const mat4 m, const float p[3], float out[3]) {
+	for (int r = 0; r < 3; r++) {
+		out[r] = m[r] * p[0] + m[4 + r] * p[1] + m[8 + r] * p[2] + m[12 + r];
+	}
+}
+
+static void draw_cube_body(struct wz_output *o, const mat4 proj, const mat4 view,
+		float alpha) {
+	float W = o->box.width, H = o->box.height, a = W / 2;
+	struct face faces[NUM_WS + 2];
+	int nf = 0;
+	for (int i = 0; i < NUM_WS; i++) {
+		/* face i is face 0 rotated by i*90 degrees around y */
+		float ang = i * M_PI / 2, cs = cosf(ang), sn = sinf(ang);
+		float base[4][3] = { { -a, H / 2, a }, { a, H / 2, a }, { -a, -H / 2, a },
+			{ a, -H / 2, a } };
+		struct face *f = &faces[nf++];
+		for (int k = 0; k < 4; k++) {
+			f->c[k][0] = base[k][0] * cs + base[k][2] * sn;
+			f->c[k][1] = base[k][1];
+			f->c[k][2] = -base[k][0] * sn + base[k][2] * cs;
+		}
+		f->n[0] = sn;
+		f->n[1] = 0;
+		f->n[2] = cs;
+		f->ws = i;
+	}
+	for (int cap = 0; cap < 2; cap++) {
+		float y = cap ? -H / 2 : H / 2;
+		struct face *f = &faces[nf++];
+		float c[4][3] = { { -a, y, -a }, { a, y, -a }, { -a, y, a }, { a, y, a } };
+		memcpy(f->c, c, sizeof(c));
+		f->n[0] = 0;
+		f->n[1] = cap ? -1 : 1;
+		f->n[2] = 0;
+		f->ws = -1;
+	}
+	for (int i = 0; i < nf; i++) {
+		float ctr[3] = { 0 }, vc[3];
+		for (int k = 0; k < 4; k++) {
+			for (int j = 0; j < 3; j++) {
+				ctr[j] += faces[i].c[k][j] / 4;
+			}
+		}
+		transform_pt(view, ctr, vc);
+		faces[i].depth = vc[2]; /* more negative = farther */
+	}
+	qsort(faces, nf, sizeof(faces[0]), face_cmp);
+
+	mat4 mvp;
+	m_mul(mvp, proj, view);
+	for (int i = 0; i < nf; i++) {
+		struct face *f = &faces[i];
+		/* the cube is convex, so drawing only the faces that point at the
+		 * camera is exactly right; light them by how squarely they do */
+		float nv[3], zero[3] = { 0 }, oz[3], ctr[3] = { 0 }, vc[3];
+		transform_pt(view, f->n, nv);
+		transform_pt(view, zero, oz);
+		for (int k = 0; k < 4; k++) {
+			for (int j = 0; j < 3; j++) {
+				ctr[j] += f->c[k][j] / 4;
+			}
+		}
+		transform_pt(view, ctr, vc);
+		float n3[3] = { nv[0] - oz[0], nv[1] - oz[1], nv[2] - oz[2] };
+		float len = sqrtf(vc[0] * vc[0] + vc[1] * vc[1] + vc[2] * vc[2]);
+		float facing = -(n3[0] * vc[0] + n3[1] * vc[1] + n3[2] * vc[2]) / fmaxf(len, 1);
+		if (facing <= 0) {
+			continue;
+		}
+		float dim = 0.4f + 0.6f * facing;
+		if (f->ws >= 0) {
+			draw_face_tex(o->ws_tex[f->ws], mvp, f->c, alpha, dim);
+		} else {
+			use_prog(&gl.wall, mvp);
+			const float (*c)[3] = palettes[4];
+			glUniform3fv(gl.wall.c1, 1, c[0]);
+			glUniform3fv(gl.wall.c2, 1, c[1]);
+			glUniform3fv(gl.wall.c3, 1, c[2]);
+			glUniform1f(gl.wall.seed, 3.0f);
+			glUniform1f(gl.wall.alpha, alpha * dim);
+			draw_quad3(&gl.wall, f->c, 0, 0, 1, 1);
+		}
+	}
+}
+
+static void render_cube(struct wz_output *o) {
+	struct wz_server *s = o->server;
+	float W = o->box.width, H = o->box.height;
+	const float fovy = 45;
+	float d0 = (H / 2) / tanf(fovy * M_PI / 360);
+	double z = ease(s->cube_zoom);
+	float dist = W / 2 + d0 + z * W * 1.15f;
+
+	mat4 flat_bg;
+	m_ortho_box(flat_bg, &o->box);
+	draw_wallpaper(flat_bg, 4, o->box.x, o->box.y, o->box.width, o->box.height, 1);
+
+	mat4 proj, flip, view;
+	m_perspective(proj, fovy, W / H, 10, dist + 4 * W);
+	m_ident(flip);
+	flip[5] = -1; /* world y-up -> our y-down framebuffer */
+	m_mul(proj, flip, proj);
+
+	m_ident(view);
+	m_translate(view, 0, 0, -dist);
+	m_rot_x(view, s->cube_pitch + 12 * z);
+	m_rot_y(view, -s->cube_angle);
+
+	/* reflection on an imaginary floor */
+	if (z > 0.01) {
+		mat4 refl;
+		memcpy(refl, view, sizeof(mat4));
+		float gap = H * 0.06f;
+		m_translate(refl, 0, -H - 2 * gap, 0);
+		m_scale(refl, 1, -1, 1);
+		draw_cube_body(o, proj, refl, 0.22f * z);
+	}
+	draw_cube_body(o, proj, view, 1);
+}
+
+/* ------------------------------------------------------------------ expo */
+
+#define EXPO_COLS 2
+#define EXPO_GAP_FRAC 0.06
+
+static void expo_transform(struct wz_server *s, struct wz_output *o, double *S,
+		double *Ox, double *Oy) {
+	double W = o->box.width, H = o->box.height;
+	double G = W * EXPO_GAP_FRAC, m = fmin(W, H) * 0.05;
+	int rows = (NUM_WS + EXPO_COLS - 1) / EXPO_COLS;
+	double ww = EXPO_COLS * W + (EXPO_COLS - 1) * G, wh = rows * H + (rows - 1) * G;
+	double S1 = fmin((W - 2 * m) / ww, (H - 2 * m) / wh);
+	double O1x = (W - S1 * ww) / 2, O1y = (H - S1 * wh) / 2;
+	double O0x = -(s->ws % EXPO_COLS) * (W + G), O0y = -(s->ws / EXPO_COLS) * (H + G);
+	double e = ease(s->expo_t);
+	*S = lerp(1, S1, e);
+	*Ox = lerp(O0x, O1x, e);
+	*Oy = lerp(O0y, O1y, e);
+}
+
+int expo_ws_at(struct wz_server *s, struct wz_output *o, double lx, double ly,
+		double *wx, double *wy) {
+	double S, Ox, Oy, W = o->box.width, H = o->box.height, G = W * EXPO_GAP_FRAC;
+	expo_transform(s, o, &S, &Ox, &Oy);
+	double px = (lx - o->box.x - Ox) / S, py = (ly - o->box.y - Oy) / S;
+	int col = floor(px / (W + G)), row = floor(py / (H + G));
+	if (col < 0 || row < 0 || col >= EXPO_COLS) {
+		return -1;
+	}
+	double cx = px - col * (W + G), cy = py - row * (H + G);
+	int ws = row * EXPO_COLS + col;
+	if (ws >= NUM_WS || cx > W || cy > H) {
+		return -1;
+	}
+	if (wx) {
+		*wx = o->box.x + cx;
+		*wy = o->box.y + cy;
+	}
+	return ws;
+}
+
+static void render_expo(struct wz_output *o) {
+	struct wz_server *s = o->server;
+	double S, Ox, Oy, W = o->box.width, H = o->box.height, G = W * EXPO_GAP_FRAC;
+	expo_transform(s, o, &S, &Ox, &Oy);
+	mat4 proj;
+	m_ortho_box(proj, &o->box);
+	draw_wallpaper(proj, 4, o->box.x, o->box.y, W, H, 1);
+	double e = ease(s->expo_t);
+	for (int i = 0; i < NUM_WS; i++) {
+		double x = o->box.x + Ox + S * (i % EXPO_COLS) * (W + G);
+		double y = o->box.y + Oy + S * (i / EXPO_COLS) * (H + G);
+		if (i == s->expo_hover && e > 0.5) {
+			draw_frame_rect(proj, x, y, W * S, H * S, 4, 0.35, 0.65, 1.0, e);
+		} else if (i == s->ws) {
+			draw_frame_rect(proj, x, y, W * S, H * S, 3, 1, 1, 1, 0.5 * e);
+		}
+		const float c[4][3] = { { x, y, 0 }, { x + W * S, y, 0 },
+			{ x, y + H * S, 0 }, { x + W * S, y + H * S, 0 } };
+		float dim = (i == s->expo_hover || e < 0.5) ? 1.0f : 0.8f;
+		draw_face_tex(o->ws_tex[i], proj, c, 1, dim);
+	}
+}
+
+/* ----------------------------------------------------------------- scale */
+
+void scale_layout(struct wz_server *s) {
+	struct wz_output *o = output_at(s, s->cursor->x, s->cursor->y);
+	if (!o) {
+		return;
+	}
+	int n = 0;
+	struct wz_view *v;
+	wl_list_for_each(v, &s->views, link) {
+		if (v->mapped && v->ws == s->ws) {
+			n++;
+		}
+	}
+	if (n == 0) {
+		return;
+	}
+	int cols = ceil(sqrt(n)), rows = (n + cols - 1) / cols;
+	struct wlr_box a = o->usable;
+	double pad = 60, cw = (a.width - pad) / (double)cols,
+		ch = (a.height - pad) / (double)rows;
+	/* stable order: oldest first, i.e. walk the list back to front */
+	int i = 0;
+	wl_list_for_each_reverse(v, &s->views, link) {
+		if (!v->mapped || v->ws != s->ws) {
+			continue;
+		}
+		int col = i % cols, row = i / cols;
+		int in_row = (row == rows - 1) ? n - row * cols : cols;
+		double off = (cols - in_row) * cw / 2;
+		double w = view_width(v), h = view_height(v);
+		v->slot_s = fmin(1, fmin((cw - pad) / w, (ch - pad) / h));
+		v->slot_x = a.x + pad / 2 + off + cw * (col + 0.5);
+		v->slot_y = a.y + pad / 2 + ch * (row + 0.5);
+		i++;
+	}
+}
+
+struct wz_view *scale_view_at(struct wz_server *s, double lx, double ly) {
+	struct wz_view *v;
+	wl_list_for_each(v, &s->views, link) {
+		if (!v->mapped || v->ws != s->ws) {
+			continue;
+		}
+		double w = view_width(v) * v->slot_s, h = view_height(v) * v->slot_s;
+		if (fabs(lx - v->slot_x) <= w / 2 && fabs(ly - v->slot_y) <= h / 2) {
+			return v;
+		}
+	}
+	return NULL;
+}
+
+/* --------------------------------------------------------------- effects */
+
+static bool approach(double *v, double target, double rate, double dt, double eps) {
+	*v += (target - *v) * (1 - exp(-rate * dt));
+	if (fabs(target - *v) < eps) {
+		*v = target;
+		return false;
+	}
+	return true;
+}
+
+bool effects_tick(struct wz_server *s, double dt) {
+	double sp = s->cfg.anim_speed;
+	bool busy = false;
+
+	busy |= approach(&s->cube_angle, s->cube_angle_target, 7 * sp, dt, 0.05);
+	busy |= approach(&s->cube_pitch, s->cube_pitch_target, 7 * sp, dt, 0.05);
+	bool rotating = s->cube_held || s->cube_angle != s->cube_angle_target ||
+		s->cube_pitch != 0;
+	if (rotating && fabs(s->cube_angle - s->cube_angle_target) < 12 && !s->cube_held) {
+		rotating = false; /* start zooming back in for the final stretch */
+	}
+	busy |= approach(&s->cube_zoom, rotating ? 1 : 0, 6 * sp, dt, 0.002);
+	if (!busy && !s->cube_held) {
+		double a = fmod(s->cube_angle_target, 360);
+		if (a < 0) {
+			a += 360;
+		}
+		s->cube_angle = s->cube_angle_target = a;
+	}
+	busy |= approach(&s->expo_t, s->expo_target, 9 * sp, dt, 0.002);
+	busy |= approach(&s->scale_t, s->scale_target, 9 * sp, dt, 0.002);
+	busy |= approach(&s->zoom, s->zoom_target, 10 * sp, dt, 0.001);
+
+	struct wz_view *v;
+	wl_list_for_each(v, &s->views, link) {
+		if (!v->mapped) {
+			continue;
+		}
+		if (v->open_t < 1) {
+			v->open_t = fmin(1, v->open_t + dt * sp / 0.22);
+			busy = true;
+		}
+		busy |= wobbly_step(&v->wob, &s->cfg, dt, v->x, v->y, view_width(v),
+			view_height(v));
+	}
+	struct wz_ghost *g, *tmp;
+	wl_list_for_each_safe(g, tmp, &s->ghosts, link) {
+		g->t += dt * sp / 0.25;
+		wobbly_step(&g->wob, &s->cfg, dt, g->x, g->y, g->w, g->h);
+		if (g->t >= 1) {
+			wl_list_remove(&g->link);
+			wlr_buffer_unlock(g->buffer);
+			free(g);
+		} else {
+			busy = true;
+		}
+	}
+	return busy;
+}
+
+/* ---------------------------------------------------------------- output */
+
+static void frame_done_iter(struct wlr_surface *surface, int sx, int sy, void *data) {
+	wlr_surface_send_frame_done(surface, data);
+}
+
+static void send_frame_done(struct wz_output *o, bool all_ws) {
+	struct wz_server *s = o->server;
+	struct timespec now;
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	struct wz_view *v;
+	wl_list_for_each(v, &s->views, link) {
+		if (v->mapped && (all_ws || v->ws == s->ws)) {
+			view_for_each_surface(v, frame_done_iter, &now);
+		}
+	}
+	struct wz_unmanaged *u;
+	wl_list_for_each(u, &s->unmanaged, link) {
+		if (u->mapped && u->xw->surface) {
+			wlr_surface_for_each_surface(u->xw->surface, frame_done_iter, &now);
+		}
+	}
+	for (int i = 0; i < 4; i++) {
+		struct wz_layer *l;
+		wl_list_for_each(l, &o->layers[i], link) {
+			if (l->mapped) {
+				wlr_layer_surface_v1_for_each_surface(l->ls, frame_done_iter, &now);
+			}
+		}
+	}
+}
+
+void render_output(struct wz_output *o) {
+	struct wz_server *s = o->server;
+	struct wlr_output *wo = o->wlr_output;
+	struct wlr_output_state state;
+	wlr_output_state_init(&state);
+	struct wlr_render_pass *pass = wlr_output_begin_render_pass(wo, &state, NULL);
+	if (!pass) {
+		wlr_output_state_finish(&state);
+		return;
+	}
+	bool cube = s->cube_zoom > 0 || s->cube_held || s->cube_pitch != 0 ||
+		s->cube_angle != s->cube_angle_target;
+	bool expo = s->expo_t > 0;
+
+	if (ensure_programs(s)) {
+		GLint fb = 0;
+		glGetIntegerv(GL_FRAMEBUFFER_BINDING, &fb);
+		int pw = wo->width, ph = wo->height;
+		glViewport(0, 0, pw, ph);
+		glDisable(GL_SCISSOR_TEST);
+		glDisable(GL_DEPTH_TEST);
+		glDisable(GL_CULL_FACE);
+		glEnable(GL_BLEND);
+		glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+		glBindBuffer(GL_ARRAY_BUFFER, 0);
+		glClearColor(0, 0, 0, 1);
+
+		if (expo || cube) {
+			render_faces(o, fb, pw, ph);
+			glClear(GL_COLOR_BUFFER_BIT);
+			if (expo) {
+				render_expo(o);
+			} else {
+				render_cube(o);
+			}
+		} else {
+			glClear(GL_COLOR_BUFFER_BIT);
+			mat4 proj;
+			m_ortho_box(proj, &o->box);
+			if (s->zoom > 1.0001) {
+				double cx = clampd(s->cursor->x, o->box.x, o->box.x + o->box.width);
+				double cy = clampd(s->cursor->y, o->box.y, o->box.y + o->box.height);
+				m_translate(proj, cx, cy, 0);
+				m_scale(proj, s->zoom, s->zoom, 1);
+				m_translate(proj, -cx, -cy, 0);
+			}
+			render_ws(o, s->ws, proj, true);
+		}
+
+		glBindFramebuffer(GL_FRAMEBUFFER, fb);
+		glUseProgram(0);
+		glActiveTexture(GL_TEXTURE0);
+		glBindTexture(GL_TEXTURE_2D, 0);
+		glViewport(0, 0, pw, ph);
+	}
+
+	wlr_output_add_software_cursors_to_render_pass(wo, pass, NULL);
+	if (!wlr_render_pass_submit(pass)) {
+		wlr_output_state_finish(&state);
+		return;
+	}
+	wlr_output_commit_state(wo, &state);
+	wlr_output_state_finish(&state);
+	send_frame_done(o, expo || cube);
+}

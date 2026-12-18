@@ -1,0 +1,6 @@
+[Desktop Entry]
+Name=wompiz
+Comment=Compiz-style eye-candy Wayland compositor
+Exec=wompiz
+Type=Application
+DesktopNames=wompiz
