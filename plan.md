@@ -239,27 +239,52 @@ be turned on and off.
 **Done when:** each effect can be switched on and off from the config
 without touching the others.
 
-## Phase 5: architecture for plugins and a settings app
+## Phase 5: architecture for plugins and a settings app ✅
 
-- [ ] Split `render.c` into a small core (window drawing, transforms,
-      mesh) plus one file per effect behind an `effect` interface:
-      `init`, `tick(dt)`, `paint_output` / `paint_window` hooks, `input`
-      hooks, and `config`.
-- [ ] Split `main.c` into `output.c`, `input.c`, `xdg.c`, `layer.c`,
-      `xwayland.c`, `keybind.c` and `config.c`.
-- [ ] Effect hook order and window transforms built as a stack. That
-      makes transform-aware hit testing fall out naturally.
-- [ ] IPC socket and `wompizctl`: list windows, switch workspace, toggle
-      effects, set options, reload config, subscribe to events. Use JSON
-      lines.
-- [ ] **wompiz settings manager**, a GTK4/libadwaita app in the spirit of
-      CCSM. It reads the effect list and option schemas over IPC and
-      writes the config file.
-- [ ] Optional: load effects as shared libraries (`dlopen`) once the
-      interface is stable.
+- [x] `render.c` split into a core that draws one frame (windows with their
+      paint state, layers, damage, scan-out, timing), `gl.c` (matrices,
+      shader programs, quads, meshes), and one file per effect in
+      `src/effects/`: shadows, wobbly, open_close, zoom, scale, expo, cube,
+      hud, and a new dim_inactive. `effect.h` defines the interface:
+      `init`/`finish`/`configure`, `tick`/`active`, `paint_window` and
+      `paint_window_under`/`_over`, `paint_workspace`, `paint_output` (an
+      effect that draws the whole frame, like the cube) with
+      `output_transform` and `paint_overlay`, input hooks (`button`,
+      `motion`, `axis`, `key`, with a grab), window and workspace events,
+      and named actions for key bindings and the socket.
+- [x] `main.c` split into `view.c`, `xdg.c`, `layer.c`, `xwayland.c`,
+      `cursor.c`, `workspace.c`, `keybind.c` and `damage.c` (`output.c`,
+      `input.c` and `config.c` were already separate).
+- [x] Effects run in a fixed order and each one edits a window's paint
+      state: opacity, brightness, a 2D affine transform and a mesh
+      deformation. Hit testing undoes the same state, so clicks land on a
+      wobbling, scaled or zoomed window where it is drawn.
+- [x] JSON lines on the control socket (`windows`, `outputs`, `state`,
+      `effects` with option schemas, `set`, `workspace`, `action`,
+      `reload`, `subscribe` to workspace/window/effect/config events), next
+      to the text commands; `wompizctl effect NAME on|off`, `set`,
+      `subscribe`, or any JSON request.
+- [x] **wompiz-settings** (Python, GTK 4, libadwaita): effects grouped by
+      category with on/off switches, a page of options for each (switches,
+      spin buttons, colour buttons, drop-downs, text), reset to default,
+      live updates from events. It reads the effects over the socket, or
+      from `wompiz -E` when wompiz isn't running, applies changes live and
+      edits the config file in place. Also a command-line mode.
+- [ ] Optional: load effects as shared libraries (`dlopen`). Skipped: the
+      interface is new and will change with the Phase 4 effects; built-in
+      effects register themselves the same way a plugin would, so this
+      stays a small change for later.
 
 **Done when:** adding a new effect means adding one file plus a config
-schema, and the settings app picks it up without code changes.
+schema, and the settings app picks it up without code changes ✅.
+`dim_inactive.c` was added that way: one file and one line in
+`meson.build`, and it showed up in the config file, `wompizctl`, the
+settings app and the docs test. The port draws the same pixels as before
+in every mode tested (desktop, cube, expo, scale, zoom).
+
+Not verified yet: the settings app on a real desktop (it was driven in a
+headless wompiz with a virtual pointer), and the GUI in CI (CI has no GPU,
+so it runs only the unit tests, which do cover its config editing).
 
 ## Phase 6: release
 

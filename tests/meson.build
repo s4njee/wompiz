@@ -16,13 +16,19 @@ solid_client = executable('solid-client',
   dependencies: [wayland_client])
 
 test_wobbly = executable('test-wobbly',
-  ['test-wobbly.c', '../src/wobbly.c'] + proto_src,
-  dependencies: [wlroots, wayland_server, glesv2, pixman, xcb, xcb_icccm, math])
+  ['test-wobbly.c', '../src/wobbly.c'],
+  dependencies: [math])
 test('wobbly', test_wobbly, suite: 'unit')
 
 python = find_program('python3')
+test('settings-config', python,
+  args: [files('test-settings-config.py')],
+  suite: 'unit')
+test('config-example', python,
+  args: [files('test-config-example.py'), wompiz],
+  suite: 'unit')
 test('headless', python,
   args: [files('headless_test.py'), wompiz, solid_client],
   suite: 'headless',
-  timeout: 120,
+  timeout: 240,
   is_parallel: false)

@@ -14,22 +14,59 @@
 # gestures = yes
 # show fullscreen windows without compositing when they fit the monitor
 # direct_scanout = yes
+# draw cube/expo faces at half size while they move (sharp once they stop)
+# lowres_faces = yes
 # export WAYLAND_DISPLAY etc. to dbus/systemd for portals:
 # auto = only when started from a TTY/display manager
 # import_environment = auto
 
 [effects]
-# wobbly = yes
-# cube = yes              ; no: switch workspaces without the cube
-# cube_reflection = yes
-# open_close = yes        ; window open/close/minimize animations
-# shadows = yes
-# lowres_faces = yes      ; cube/expo faces at half size while they move
+# Turn effects on or off. Each one has its options in a section of its
+# own below; wompiz-settings and `wompizctl effects` list them all.
+# WOMPIZ_<EFFECT>_<OPTION> overrides an option (WOMPIZ_WOBBLY_SPRING=200).
+# shadows = yes          ; Window shadows
+# wobbly = yes           ; Wobbly windows
+# dim_inactive = no      ; Dim inactive windows
+# open_close = yes       ; Open and close animations
+# zoom = yes             ; Screen zoom
+# scale = yes            ; Scale
+# expo = yes             ; Expo
+# cube = yes             ; Desktop cube
+# hud = yes              ; Performance HUD
+
+[shadows]
+# radius = 28                  ; how far the shadow spreads, in pixels (0 to 128)
+# offset = 16                  ; how far below the window it falls (-64 to 64)
+# opacity = 0.55               ; opacity (0 to 1)
 
 [wobbly]
-# spring = 380
-# anchor = 30
-# friction = 7
+# spring = 380                 ; how hard the window pulls itself together (10 to 5000)
+# anchor = 30                  ; how hard each part pulls back to the window's real shape (0 to 1000)
+# friction = 7                 ; higher settles faster (0.1 to 100)
+# maximize = yes               ; wobble on maximize
+
+[dim_inactive]
+# brightness = 0.75            ; how bright inactive windows are; 1 is not dimmed (0.2 to 1)
+
+[open_close]
+# open_time = 0.22             ; seconds a window takes to appear (0.01 to 3)
+# close_time = 0.25            ; seconds a closed window takes to fade out (0.01 to 3)
+
+[zoom]
+# step = 1.25                  ; zoom factor per scroll step or key press (1.01 to 4)
+# max = 16                     ; maximum zoom (1 to 64)
+
+[scale]
+# spacing = 60                 ; pixels between the windows (0 to 400)
+# dim = 0.7                    ; how bright the windows not under the pointer are (0 to 1)
+
+[expo]
+# spacing = 0.06               ; gap between workspaces, as a share of the screen width (0 to 0.5)
+
+[cube]
+# reflection = yes             ; mirror the cube on the floor while it turns
+# reflection_opacity = 0.22    ; reflection opacity (0 to 1)
+# zoom = 1.63                  ; how far the camera backs off while turning (0 to 5)
 
 # One section per monitor, by connector name (see `wompiz` log or
 # `wlr-randr`). [output *] applies to every output without its own section.
@@ -67,8 +104,8 @@
 # names: Return, Tab, Left, F1, XF86AudioRaiseVolume, a, 1, ...
 # Actions: exec CMD, terminal, launcher, close, maximize, fullscreen,
 #   minimize, expo, scale, cycle-windows, workspace N|prev|next,
-#   move-to-workspace N|prev|next, zoom-in, zoom-out, reload, hud, quit,
-#   none (removes a default binding).
+#   move-to-workspace N|prev|next, reload, quit, none (removes a default
+#   binding), and the effects' actions: expo, scale, zoom-in, zoom-out, hud.
 # These are the defaults:
 # Super+Return = terminal
 # Super+D = launcher

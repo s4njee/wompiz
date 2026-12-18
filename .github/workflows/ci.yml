@@ -24,7 +24,7 @@ jobs:
           pacman -Syu --noconfirm --needed \
             base-devel meson ninja pkgconf git python \
             wlroots0.20 wayland wayland-protocols libxkbcommon libinput \
-            pango gdk-pixbuf2 ttf-dejavu \
+            pango gdk-pixbuf2 json-c ttf-dejavu \
             libxcb xcb-util-wm pixman mesa grim xorg-xwayland
 
       - uses: actions/checkout@v4

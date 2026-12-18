@@ -55,7 +55,7 @@ static void output_frame(struct wl_listener *listener, void *data) {
 	}
 	/* needs_frame: wlroots wants a commit, e.g. for screencopy */
 	if (!pixman_region32_not_empty(&o->damage_ring.current) &&
-			!o->wlr_output->needs_frame && !o->hud_tick) {
+			!o->wlr_output->needs_frame && !o->force_frame) {
 		o->stats.skipped++;
 		render_frame_done(o); /* answer frame callbacks all the same */
 	} else {
@@ -209,9 +209,7 @@ static void output_destroy(struct wl_listener *listener, void *data) {
 	wl_list_remove(&o->damage.link);
 	wl_list_remove(&o->needs_frame.link);
 	wlr_damage_ring_finish(&o->damage_ring);
-	if (o->hud_tex) {
-		wlr_texture_destroy(o->hud_tex);
-	}
+	effects_output_destroy(o);
 	o->wlr_output->data = NULL;
 	free(o);
 	output_manager_schedule_update(s);

@@ -4,7 +4,7 @@
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include "../src/wompiz.h"
+#include "../src/wobbly.h"
 
 static int failures;
 
@@ -17,9 +17,7 @@ static int failures;
 	} \
 } while (0)
 
-static const struct wz_config cfg = {
-	.wob_spring = 380, .wob_anchor = 30, .wob_friction = 7, .anim_speed = 1,
-};
+static const struct wz_wobbly_params cfg = { .spring = 380, .anchor = 30, .friction = 7 };
 
 /* At rest the Bezier patch must be the plain window rectangle. */
 static void test_rest_is_identity(void) {

@@ -40,7 +40,7 @@ static void update_caps(struct wz_server *s) {
 
 /* --------------------------------------------------------- shortcuts */
 
-static struct wlr_keyboard_shortcuts_inhibitor_v1 *focused_inhibitor(
+struct wlr_keyboard_shortcuts_inhibitor_v1 *input_focused_inhibitor(
 		struct wz_server *s) {
 	struct wlr_surface *focus = s->seat->keyboard_state.focused_surface;
 	struct wlr_keyboard_shortcuts_inhibitor_v1 *i;
@@ -53,78 +53,13 @@ static struct wlr_keyboard_shortcuts_inhibitor_v1 *focused_inhibitor(
 }
 
 bool input_shortcuts_inhibited(struct wz_server *s) {
-	return !s->shortcuts_inhibit_overridden && focused_inhibitor(s);
+	return !s->shortcuts_inhibit_overridden && input_focused_inhibitor(s);
 }
 
 static void new_shortcuts_inhibitor(struct wl_listener *listener, void *data) {
 	struct wz_server *s = wl_container_of(listener, s, new_shortcuts_inhibitor);
 	s->shortcuts_inhibit_overridden = false;
 	wlr_keyboard_shortcuts_inhibitor_v1_activate(data);
-}
-
-static bool run_binding(struct wz_server *s, xkb_keysym_t sym, uint32_t mods) {
-	mods &= ~(WLR_MODIFIER_CAPS | WLR_MODIFIER_MOD2); /* Caps and Num Lock */
-	sym = xkb_keysym_to_lower(sym);
-	for (int i = 0; i < s->cfg.n_bindings; i++) {
-		struct wz_binding *b = &s->cfg.bindings[i];
-		if (b->sym == sym && b->mods == mods) {
-			wz_run_action(s, b); /* may reload the config: b is gone after */
-			return true;
-		}
-	}
-	return false;
-}
-
-/* Handles a key press if it is a compositor shortcut. VT switching always
- * works, even on a lock screen, and Super+Escape gets the keyboard back
- * from an app that inhibits shortcuts (a VM or remote desktop).
- *
- * Bindings are matched against the key's unshifted keysym with all
- * modifiers ("Super+Shift+1" works on any layout), then against the keysym
- * the modifiers produce, without the modifiers that produced it
- * ("Super+exclam"). */
-static bool handle_binding(struct wz_server *s, struct wlr_keyboard *wk,
-		uint32_t keycode) {
-	struct xkb_state *st = wk->xkb_state;
-	uint32_t mods = wlr_keyboard_get_modifiers(wk);
-	const xkb_keysym_t *syms;
-	int n = xkb_state_key_get_syms(st, keycode, &syms);
-	for (int i = 0; i < n; i++) {
-		if (wz_fixed_key(s, syms[i], mods)) {
-			return true;
-		}
-	}
-	if (s->locked) {
-		return false;
-	}
-	for (int i = 0; i < n; i++) {
-		if (syms[i] == XKB_KEY_Escape && (mods & WLR_MODIFIER_LOGO) &&
-				focused_inhibitor(s)) {
-			s->shortcuts_inhibit_overridden = !s->shortcuts_inhibit_overridden;
-			wlr_log(WLR_INFO, "shortcuts %s for the focused window",
-				s->shortcuts_inhibit_overridden ? "taken back" : "handed back");
-			return true;
-		}
-	}
-	if (input_shortcuts_inhibited(s)) {
-		return false;
-	}
-	const xkb_keysym_t *raw;
-	int nraw = xkb_keymap_key_get_syms_by_level(wk->keymap, keycode,
-		xkb_state_key_get_layout(st, keycode), 0, &raw);
-	for (int i = 0; i < nraw; i++) {
-		if (run_binding(s, raw[i], mods)) {
-			return true;
-		}
-	}
-	uint32_t consumed = xkb_state_key_get_consumed_mods2(st, keycode,
-		XKB_CONSUMED_MODE_XKB);
-	for (int i = 0; i < n; i++) {
-		if (run_binding(s, syms[i], mods & ~consumed)) {
-			return true;
-		}
-	}
-	return false;
 }
 
 /* ---------------------------------------------------------- keyboards */
@@ -450,7 +385,7 @@ static void swipe_begin(struct wl_listener *listener, void *data) {
 	struct wz_server *s = wl_container_of(listener, s, swipe_begin);
 	struct wlr_pointer_swipe_begin_event *e = data;
 	input_notify_activity(s);
-	bool overview = s->expo_target > 0 || s->scale_target > 0;
+	bool overview = s->overview != NULL;
 	s->gesture = 0;
 	if (s->cfg.gestures && !s->locked && !input_shortcuts_inhibited(s) &&
 			s->cursor_mode == CUR_PASSTHROUGH &&
@@ -507,14 +442,14 @@ static void swipe_end(struct wl_listener *listener, void *data) {
 	if (e->cancelled || fabs(s->gesture_dy) < 50) {
 		return;
 	}
+	struct wz_effect *expo = effect_for_action("expo");
+	bool expo_open = expo && s->overview == expo;
 	if (s->gesture_dy < 0) { /* up */
-		if (s->expo_target == 0) {
-			wz_expo_toggle(s);
-		}
-	} else if (s->expo_target > 0) {
-		wz_expo_toggle(s);
+		effects_action(s, "expo", "on");
+	} else if (expo_open) {
+		effects_action(s, "expo", "off");
 	} else {
-		wz_scale_toggle(s);
+		effects_action(s, "scale", "toggle");
 	}
 }
 

@@ -12,15 +12,19 @@ itself with OpenGL ES so it can do the classic Compiz effects:
 - **Scale**: spread out every window on the workspace and pick one.
 - **Zoom**: magnify the screen around the pointer.
 - **Title bars** drawn by wompiz, so they wobble and spin with the window.
-- Open/close animations, soft drop shadows, per-window opacity, and a
-  procedural aurora wallpaper with its own colour on each workspace (or
-  your own images).
+- Open/close animations, soft drop shadows, dimming of inactive windows,
+  per-window opacity, and a procedural aurora wallpaper with its own colour
+  on each workspace (or your own images).
+- **wompiz-settings**, a CCSM-like settings app (GTK 4 and libadwaita): turn
+  effects on and off and tune them, live.
 
 ## Build
 
 Needs `wlroots-0.20` (built with Xwayland), `wayland-server`,
 `wayland-protocols`, `xkbcommon`, `libinput`, `xcb`, `xcb-icccm`, `glesv2`,
-`pixman-1`, `pangocairo`, `gdk-pixbuf-2.0`, `meson` and `ninja`. Running X11 apps also needs the `Xwayland` binary.
+`pixman-1`, `pangocairo`, `gdk-pixbuf-2.0`, `json-c`, `meson` and `ninja`.
+Running X11 apps also needs the `Xwayland` binary, and the settings app needs
+Python 3 with PyGObject, GTK 4 and libadwaita.
 
 ```sh
 meson setup build
@@ -42,13 +46,14 @@ From a TTY, as your desktop:
 ```
 
 To pick it from a login screen, run `sudo ninja -C build install`. That
-installs the binary, a `wompiz` session entry for your display manager, an
-example config, and `wompiz-portals.conf`, which makes screen sharing use
+installs the binary, `wompizctl`, `wompiz-settings`, a `wompiz` session entry
+for your display manager, an example config, and `wompiz-portals.conf`, which makes screen sharing use
 `xdg-desktop-portal-wlr` (install that package too).
 
 Options: `-c FILE` reads that config file, `-s CMD` runs a command at
-startup, `-d` turns on debug logging, and `-D` runs a demo that cycles
-through the effects on its own.
+startup, `-d` turns on debug logging, `-D` runs a demo that cycles
+through the effects on its own, and `-E` prints the effects, their options
+and the values the config file gives them as JSON, then exits.
 
 A typical session adds a bar, a lock screen and idle handling in the config's
 `[autostart]` section, for example `waybar` and
@@ -93,9 +98,17 @@ wompiz reads an INI file from `$WOMPIZ_CONFIG`, else
 `$XDG_CONFIG_HOME/wompiz/config` (normally `~/.config/wompiz/config`).
 [`config.example`](config.example) lists every key: outputs (mode, scale,
 rotation, position), keyboard layout and repeat, touchpad and mouse
-settings, key bindings, number of workspaces, which effects are on, title
-bar look, wallpaper images, wobbly tuning, terminal, launcher and autostart
-commands. Mistakes are logged and skipped.
+settings, key bindings, number of workspaces, title bar look, wallpaper
+images, terminal, launcher and autostart commands, and the effects:
+`[effects]` turns each one on or off, and each effect has a section of its
+own for its options (`[wobbly] spring = 200`, `[cube] reflection = no`).
+Mistakes are logged and skipped.
+
+`wompiz-settings` edits the same file for you: it lists the effects by
+category, with a page of options for each, and every change applies at
+once. It leaves your comments and the rest of the file alone. It also works
+from a shell: `wompiz-settings --list`, `--enable wobbly no`,
+`--set cube reflection no`, `--reset cube reflection`.
 
 Saving the file applies it at once (autostart commands only run at login).
 `wompizctl reload` or Super+Shift+R reload it by hand. Monitors can also be
@@ -108,10 +121,8 @@ These environment variables override the file:
 | --- | --- | --- |
 | `WOMPIZ_TERMINAL` | first found of foot, kitty, alacritty… | Super+Return command |
 | `WOMPIZ_LAUNCHER` | first found of fuzzel, wofi… | Super+D command |
-| `WOMPIZ_WOBBLY_SPRING` | 380 | stiffness between mesh points (lower = floppier) |
-| `WOMPIZ_WOBBLY_ANCHOR` | 30 | pull back to the window's real shape |
-| `WOMPIZ_WOBBLY_FRICTION` | 7 | damping (lower = wobbles longer) |
 | `WOMPIZ_ANIM_SPEED` | 1 | speed multiplier for all animations |
+| `WOMPIZ_<EFFECT>_<OPTION>` | | any effect option, e.g. `WOMPIZ_WOBBLY_SPRING=200` |
 
 Without a `[keyboard]` section, the layout comes from the usual
 `XKB_DEFAULT_LAYOUT`, `XKB_DEFAULT_VARIANT` and `XKB_DEFAULT_OPTIONS`
@@ -184,7 +195,10 @@ meson test -C build
 
 This runs two suites:
 
-- `unit`: wobbly physics tests. These need no GPU. They also check that hit testing can invert a wobbling window.
+- `unit`: wobbly physics tests (they also check that hit testing can invert
+  a wobbling window), the settings app's config-file editing, and a check
+  that `config.example` documents every effect option with its real
+  default. These need no GPU.
 - `headless`: starts wompiz on the wlroots headless backend and checks grim
   screenshots pixel by pixel. It drives expo, scale and the cube through the
   control socket, and acts as real Wayland clients through
@@ -195,7 +209,10 @@ This runs two suites:
   while running (keys, a six-sided cube, wallpapers, colours). It also checks
   that an idle desktop draws nothing, that partial redraws (on a rotated
   HiDPI output too) match a full redraw pixel for pixel, direct scan-out,
-  the HUD, and half-size faces while expo moves. It needs a GPU render node and
+  the HUD, and half-size faces while expo moves. It turns effects on and off
+  and changes their options over the socket (with events to a subscriber),
+  and drives `wompiz-settings` (and opens its window when GTK 4 is
+  installed). It needs a GPU render node and
   `grim`, and is skipped without them. Run some tests only with
   `python3 tests/headless_test.py build/wompiz build/tests/solid-client test_idle`.
 
@@ -209,29 +226,88 @@ meson test -C build-asan
 ## Control socket
 
 wompiz listens on `$XDG_RUNTIME_DIR/wompiz.$WAYLAND_DISPLAY.sock` and exports
-the path as `$WOMPIZ_SOCK`. It takes one command per line, and replies
-`ok …` or `error …`:
+the path as `$WOMPIZ_SOCK`. It takes one request per line and answers each
+with one line:
 
 ```sh
 wompizctl expo toggle
-wompizctl reload
+wompizctl effect wobbly off
+wompizctl set wobbly friction 12
+wompizctl '{"command": "windows"}'
+wompizctl subscribe workspace window
 ```
 
 `wompizctl` is installed with wompiz; any tool that writes to a Unix socket
 works too (`echo "expo toggle" | socat - UNIX-CONNECT:$WOMPIZ_SOCK`).
 
-Commands: `expo on|off|toggle`, `scale on|off|toggle`, `workspace N`,
-`rotate left|right`, `zoom F`, `windows`, `state`, `outputs`,
-`move X Y TITLE`, `minimize TITLE`, `activate TITLE`, `warp X Y`,
-`fullscreen TITLE`, `reload`, `hud on|off|toggle`, `stats`, `idle`
-(replies once animations finish), `quit`. The tests also use
-`output-add W H`, `output-remove NAME`, `cube ANGLE|release` and `damage`
-(redraw everything). `src/ipc.c` documents the reply formats.
+A line that starts with `{` is a JSON request and gets a JSON reply:
+`windows`, `outputs`, `state`, `effects` (every effect with its option
+schema and current values), `set` (an effect's option, or on/off),
+`workspace`, `action`, `reload` and `subscribe` (then one JSON line per
+workspace switch, window opened or closed, effect change or config reload).
+
+The plain-text commands are `expo|scale|hud on|off|toggle`, `zoom F`,
+`effects`, `effect NAME on|off|toggle`, `set EFFECT OPTION VALUE`,
+`subscribe [TYPE…]`, `workspace N`, `rotate left|right`, `windows`, `state`,
+`outputs`, `move X Y TITLE`, `minimize TITLE`, `activate TITLE`,
+`warp X Y`, `fullscreen TITLE`, `reload`, `stats`, `idle` (replies once
+animations finish) and `quit`; they reply `ok …` or `error …`. The tests
+also use `output-add W H`, `output-remove NAME`, `cube ANGLE|release` and
+`damage` (redraw everything). Changes made over the socket are not saved:
+`wompiz-settings` saves them to the config file. `src/ipc.c` documents the
+reply formats.
+
+## Writing an effect
+
+An effect is one file in `src/effects/` plus a line in `meson.build`. It
+declares its options and the hooks it needs, and is then in the config
+file, `wompizctl`, `wompiz -E` and the settings app with no other changes.
+[`src/effects/dim_inactive.c`](src/effects/dim_inactive.c) is the smallest
+one:
+
+```c
+static const struct wz_option options[] = {
+	{ "brightness", "Brightness", "How bright inactive windows are",
+	  WZ_OPT_FLOAT, "0.75", 0.2, 1 },
+	{ 0 },
+};
+
+static void paint_window(const struct wz_paint_ctx *pc, struct wz_view *v,
+		struct wz_window_paint *wp) {
+	if (pc->live && v != focused_view(pc->server))
+		wp->dim *= fx_num(pc->server, &fx, 0);
+}
+
+static struct wz_effect fx = {
+	.name = "dim_inactive", .label = "Dim inactive windows",
+	.category = "Appearance", .options = options,
+	.paint_window = paint_window,
+};
+WZ_EFFECT(fx)
+```
+
+[`src/effect.h`](src/effect.h) documents every hook: animation (`tick`,
+`active`), painting (`paint_window` changes a window's opacity, brightness,
+2D transform or mesh deformation; `paint_window_under`/`_over`,
+`paint_workspace`, `paint_output` to draw a whole frame, `paint_overlay`),
+input (`button`, `motion`, `axis`, `key`, with `s->grab_effect` to take the
+pointer), window and workspace events, and named actions for key bindings
+and the socket. Hit testing undoes the same transforms the windows are
+drawn with, so a click lands where the window appears, however an effect
+moved or bent it. [`src/gl.h`](src/gl.h) has the drawing helpers and a
+`GL_PROG` macro for an effect's own shaders.
 
 ## Layout
 
-- `src/main.c`: server setup, windows, pointer, keybindings, xdg-shell,
-  layer-shell, Xwayland
+- `src/main.c`: server setup and command line
+- `src/view.c`: windows: focus, maximize, fullscreen, minimize, placement
+- `src/xdg.c`, `src/layer.c`, `src/xwayland.c`: xdg-shell, layer-shell and
+  X11 windows
+- `src/cursor.c`: the pointer: hit testing, move and resize, routing to
+  effects
+- `src/workspace.c`: workspaces and the cube's rotation state
+- `src/keybind.c`: key bindings
+- `src/damage.c`: which parts of each monitor need redrawing
 - `src/output.c`: monitors: config, hotplug, wlr-randr, DPMS, scale
 - `src/input.c`: keyboards, libinput settings, virtual input, pointer
   lock, gestures
@@ -240,9 +316,15 @@ Commands: `expo on|off|toggle`, `scale on|off|toggle`, `workspace N`,
 - `src/config.c`: the config file, key bindings, live reload
 - `src/deco.c`: title bars (cairo/pango) and their hit testing
 - `src/wallpaper.c`: image wallpapers (gdk-pixbuf)
-- `tools/wompizctl.c`: command-line client for the control socket
-- `src/render.c`: all GL drawing (windows, shadows, cube, expo, scale, zoom)
+- `src/render.c`: draws each frame: windows with their paint state, layers,
+  partial redraws, direct scan-out, frame timing
+- `src/gl.c`: GL helpers: matrices, shader programs, quads, meshes
+- `src/effect.c`: the effect registry: hooks, options, config and JSON
+- `src/effects/`: one file per effect (shadows, wobbly, dim_inactive,
+  open_close, zoom, scale, expo, cube, hud)
 - `src/wobbly.c`: the spring-mesh model behind wobbly windows
 - `src/ipc.c`: the control socket
+- `tools/wompizctl.c`: command-line client for the control socket
+- `tools/wompiz-settings`: the settings app (Python, GTK 4, libadwaita)
 - `tests/`: unit tests, the headless pixel tests, and the solid-colour test
   client

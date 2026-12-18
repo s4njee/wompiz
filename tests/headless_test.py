@@ -14,6 +14,7 @@ Usage: headless_test.py WOMPIZ_BINARY SOLID_CLIENT_BINARY [TEST_NAME...]
 """
 import ctypes
 import glob
+import json
 import mmap
 import os
 import shutil
@@ -1102,6 +1103,222 @@ def test_config_file(binary, solid, node):
     return log
 
 
+EFFECTS_CONFIG = """
+[effects]
+wobbly = no
+[cube]
+reflection = no
+bogus = 1
+"""
+
+EFFECT_NAMES = {"shadows", "wobbly", "dim_inactive", "open_close", "zoom", "scale", "expo",
+                "cube", "hud"}
+
+
+def raw_cmd(wz, line):
+    """A command whose reply may be an error."""
+    wz.sock.write(line + "\n")
+    wz.sock.flush()
+    return wz.sock.readline().strip()
+
+
+def json_cmd(wz, req):
+    return json.loads(raw_cmd(wz, json.dumps(req)))
+
+
+def effect_info(wz, name):
+    res = json_cmd(wz, {"command": "effects"})
+    check(res["ok"], f"effects: {res}")
+    return {e["name"]: e for e in res["effects"]}[name]
+
+
+def option_value(effect, name):
+    return {o["name"]: o["value"] for o in effect["options"]}[name]
+
+
+def test_effects(binary, solid, node):
+    """Effects from the config file and the environment, turned on and off
+    and changed over the socket, with events for subscribers."""
+    runtime_dir = tempfile.mkdtemp(prefix="wompiz-test-")
+    os.chmod(runtime_dir, 0o700)
+    os.environ["WOMPIZ_ZOOM_MAX"] = "2"
+    try:
+        wz = Wompiz(binary, runtime_dir, node, EFFECTS_CONFIG)
+    finally:
+        del os.environ["WOMPIZ_ZOOM_MAX"]
+    clients = []
+    try:
+        res = json_cmd(wz, {"command": "effects"})
+        names = {e["name"] for e in res["effects"]}
+        check(names == EFFECT_NAMES, f"effects: {sorted(names)}")
+        check(not effect_info(wz, "wobbly")["enabled"], "[effects] wobbly = no ignored")
+        check(option_value(effect_info(wz, "cube"), "reflection") is False,
+              "[cube] reflection = no ignored")
+        check(option_value(effect_info(wz, "zoom"), "max") == 2, "WOMPIZ_ZOOM_MAX ignored")
+        check("[cube] has no 'bogus'" in wz.logtext(), "unknown effect option not reported")
+        for e in res["effects"]:
+            for o in e["options"]:
+                check(o["type"] in ("bool", "int", "float", "color", "string", "choice") and
+                      o["label"] and "default" in o, f"{e['name']}.{o['name']}: {o}")
+
+        # events, on a second connection
+        sub = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sub.connect(os.path.join(runtime_dir, "wompiz.wayland-0.sock"))
+        sub.settimeout(10)
+        subf = sub.makefile("rw", buffering=1)
+        subf.write("subscribe workspace window effect\n")
+        subf.flush()
+        check(subf.readline().strip() == "ok", "subscribe")
+
+        clients.append(wz.spawn([solid, "200", "150", "ff0000", "red"]))
+        wz.wait_window("red")
+        ev = json.loads(subf.readline())
+        check(ev["event"] == "window" and ev["change"] == "map" and
+              ev["window"]["title"] == "red", f"map event: {ev}")
+        clients.append(wz.spawn([solid, "200", "150", "00ff00", "green"]))
+        wz.wait_window("green")
+        json.loads(subf.readline())
+        wz.cmd("move 100 100 red")
+        wz.cmd("move 600 300 green")
+        wz.cmd("workspace 2")
+        ev = json.loads(subf.readline())
+        check(ev == {"event": "workspace", "workspace": 2, "workspaces": 4},
+              f"workspace event: {ev}")
+        wz.cmd("workspace 0")
+        json.loads(subf.readline())
+        wz.cmd("idle")
+        wins = json_cmd(wz, {"command": "windows"})["windows"]
+        check({w["title"] for w in wins} == {"red", "green"} and
+              [w for w in wins if w["focused"]][0]["title"] == "green", f"windows: {wins}")
+
+        # shadows off and on again: back to the same pixels
+        with_shadows = wz.screenshot()
+        wz.cmd("effect shadows off")
+        ev = json.loads(subf.readline())
+        check(ev["event"] == "effect" and ev["effect"]["name"] == "shadows" and
+              not ev["effect"]["enabled"], f"effect event: {ev}")
+        wz.cmd("idle")
+        plain = wz.screenshot()
+        n = plain.differing(with_shadows)
+        check(n > 1000, f"turning shadows off changed {n} pixels")
+        wz.cmd("effect shadows on")
+        wz.cmd("idle")
+        check(wz.screenshot().differing(with_shadows) == 0, "shadows not drawn the same again")
+
+        # an effect that is off by default: dims the window without focus
+        wz.cmd("effect dim_inactive on")
+        wz.cmd("idle")
+        shot = wz.screenshot()
+        check(near(shot.get(200, 175), (191, 0, 0), 3), f"inactive red: {shot.get(200, 175)}")
+        check(shot.get(700, 375) == (0, 255, 0), f"focused green: {shot.get(700, 375)}")
+        wz.cmd("set dim_inactive brightness 0.5")
+        wz.cmd("idle")
+        check(near(wz.screenshot().get(200, 175), (128, 0, 0), 3), "brightness option ignored")
+        wz.cmd("effect dim_inactive off")
+
+        # options are checked against their schema
+        for bad in ("set cube reflection maybe", "set zoom max 1000", "set cube nope 1",
+                    "set nope x 1", "effect nope on"):
+            check(raw_cmd(wz, bad).startswith("error"), f"'{bad}' accepted")
+        res = json_cmd(wz, {"command": "set", "effect": "zoom", "option": "max", "value": 99})
+        check(res["ok"] is False and res["error"] == "invalid value", f"JSON set: {res}")
+        res = json_cmd(wz, {"command": "set", "effect": "zoom", "option": "max", "value": 3})
+        check(res == {"ok": True}, f"JSON set: {res}")
+        wz.cmd("zoom 9")
+        check(wz.state()["zoom"] == "3.00", f"zoom limit: {wz.state()}")
+        wz.cmd("zoom 1")
+        check(json_cmd(wz, {"command": "nonsense"})["ok"] is False, "unknown JSON command")
+        check(json_cmd(wz, {"command": "action", "name": "expo", "arg": "on"})["ok"], "action")
+        check(wz.state()["expo"] == "1", "JSON action did not open expo")
+        wz.cmd("expo off")
+
+        # without the cube, workspace switches are instant and "cube" is refused
+        wz.cmd("effect cube off")
+        check(raw_cmd(wz, "cube 30") == "error effect cube is off", "cube while off")
+        wz.cmd("idle")
+        before = wz.stats()[0]["frames"]
+        wz.cmd("workspace 1")
+        wz.cmd("idle")
+        st = wz.stats()[0]
+        check(st["mode"] != "cube" and st["frames"] - before <= 3,
+              f"switch without the cube: {st['frames'] - before} frames, {st['mode']}")
+        wz.cmd("workspace 0")
+        wz.cmd("effect cube on")
+        sub.close()
+        for p in clients:
+            p.terminate()
+            p.wait(timeout=5)
+        wz.cmd("idle")
+    finally:
+        code = wz.stop()
+        log = wz.logtext()
+        shutil.rmtree(runtime_dir, ignore_errors=True)
+    check(code == 0, f"wompiz exited with status {code}")
+    return log
+
+
+SETTINGS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tools",
+                        "wompiz-settings")
+
+
+def test_settings_app(binary, solid, node):
+    """wompiz-settings changes wompiz and edits the config file in place;
+    its window opens (when GTK 4 and libadwaita are there)."""
+    runtime_dir = tempfile.mkdtemp(prefix="wompiz-test-")
+    os.chmod(runtime_dir, 0o700)
+    wz = Wompiz(binary, runtime_dir, node, "# keep me\n[cube]\nreflection = yes ; shiny\n")
+    cfg = os.path.join(runtime_dir, "config")
+    env = dict(wz.env, WOMPIZ_SOCK=os.path.join(runtime_dir, "wompiz.wayland-0.sock"),
+               WOMPIZ_BIN=binary, NO_AT_BRIDGE="1")
+
+    def settings(*args):
+        return subprocess.run([sys.executable, SETTINGS, *args], env=env,
+                              capture_output=True, text=True, timeout=30)
+    try:
+        r = settings("--set", "cube", "reflection", "no")
+        check(r.returncode == 0, f"--set: {r.stderr}")
+        text = open(cfg).read()
+        check("# keep me" in text and "reflection = no ; shiny" in text, f"config:\n{text}")
+        check(option_value(effect_info(wz, "cube"), "reflection") is False,
+              "--set did not reach wompiz")
+        r = settings("--enable", "wobbly", "no")
+        check(r.returncode == 0 and "[effects]\nwobbly = no" in open(cfg).read(),
+              f"--enable: {r.stderr}")
+        check(not effect_info(wz, "wobbly")["enabled"], "--enable did not reach wompiz")
+        check(settings("--set", "zoom", "max", "1000").returncode == 1, "bad value accepted")
+        r = settings("--reset", "cube", "reflection")
+        check(r.returncode == 0 and "reflection" not in open(cfg).read(),
+              f"--reset: {open(cfg).read()}")
+        check(option_value(effect_info(wz, "cube"), "reflection") is True,
+              "--reset did not reach wompiz")
+        # without wompiz it reads the same through "wompiz -E"
+        r = settings("--list")
+        check(r.returncode == 0 and "wobbly       off" in r.stdout, f"--list:\n{r.stdout}")
+
+        has_gtk = subprocess.run(
+            [sys.executable, "-c", "import gi; gi.require_version('Gtk', '4.0'); "
+             "gi.require_version('Adw', '1'); from gi.repository import Adw"],
+            capture_output=True).returncode == 0
+        if has_gtk:
+            app = subprocess.Popen([sys.executable, SETTINGS], env=env,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                wz.wait_window("wompiz Settings", timeout=30)
+                w = wz.window("wompiz Settings")
+                check(w["w"] > 300 and w["h"] > 300, f"settings window {w}")
+            finally:
+                app.terminate()
+                app.wait(timeout=10)
+        else:
+            print("  (no GTK 4 / libadwaita for Python: window not checked)")
+    finally:
+        code = wz.stop()
+        log = wz.logtext()
+        shutil.rmtree(runtime_dir, ignore_errors=True)
+    check(code == 0, f"wompiz exited with status {code}")
+    return log
+
+
 WS_COLORS = [(220, 40, 40), (40, 200, 60), (50, 80, 230), (230, 210, 40), (200, 50, 200),
              (40, 210, 210)]
 
@@ -1285,7 +1502,7 @@ def main():
         log = wz.logtext()
         shutil.rmtree(runtime_dir, ignore_errors=True)
 
-    for extra in (test_config_file, test_config_reload):
+    for extra in (test_config_file, test_config_reload, test_effects, test_settings_app):
         if only and extra.__name__ not in only:
             continue
         ran += 1

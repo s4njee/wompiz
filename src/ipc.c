@@ -1,21 +1,42 @@
 /*
- * Control socket: a tiny line protocol for scripting wompiz (used by
- * wompizctl and the tests).
+ * Control socket for scripting wompiz: wompizctl, the settings app and the
+ * tests use it.
  *
  * The socket lives at $XDG_RUNTIME_DIR/wompiz.$WAYLAND_DISPLAY.sock and its
- * path is exported to clients as $WOMPIZ_SOCK. Send one command per line;
- * every command gets exactly one reply line, "ok ..." or "error ...".
+ * path is exported to clients as $WOMPIZ_SOCK. Send one request per line;
+ * every request gets exactly one reply line.
  *
- *   expo on|off|toggle      workspace wall
- *   scale on|off|toggle     window picker
+ * A line starting with "{" is a JSON request, answered with a JSON object
+ * ({"ok": true, ...} or {"ok": false, "error": "..."}):
+ *
+ *   {"command": "windows"}                     every window, as objects
+ *   {"command": "outputs"} / {"command": "state"}
+ *   {"command": "effects"}                     effects, option schemas, values
+ *   {"command": "set", "effect": E, "option": O, "value": V}
+ *                                              change an option (not saved;
+ *                                              without option: on/off)
+ *   {"command": "workspace", "index": N}
+ *   {"command": "action", "name": "expo", "arg": "toggle"}
+ *   {"command": "reload"}
+ *   {"command": "subscribe", "events": ["workspace", "window", "effect",
+ *    "config"]}                                then one JSON line per event
+ *
+ * Other lines are text commands, answered "ok ..." or "error ...":
+ *
+ *   effects                 "ok [...]": the effects as JSON, as above
+ *   effect NAME on|off|toggle   turn an effect on or off (not saved)
+ *   set EFFECT OPTION VALUE change an effect's option (not saved)
+ *   subscribe [TYPE...]     "ok", then events as JSON lines
+ *   ACTION [ARG]            an effect's action: expo|scale|hud on|off|toggle,
+ *                           zoom F, zoom-in, zoom-out, cube ANGLE|release
  *   workspace N             go to workspace N (0-based), rotating the cube
  *   rotate left|right       rotate the cube one face
- *   zoom F                  screen zoom factor (1 = off)
  *   windows                 "ok N" then N lines: ws x y w h mapped flags title
  *                           (flags: f focused, m minimized, M maximized,
  *                           F fullscreen, - none)
- *   state                   "ok key=value ...": ws expo scale locked zoom
- *                           cursor idle_inhibited, and focus=TITLE last
+ *   state                   "ok key=value ...": ws workspaces, the effects'
+ *                           state (expo scale zoom hud), locked cursor
+ *                           idle_inhibited, and focus=TITLE last
  *   move X Y TITLE          put a window's top-left corner at X,Y
  *   minimize TITLE / activate TITLE
  *   warp X Y                move the cursor
@@ -23,9 +44,7 @@
  *   output-add W H          add a virtual output (headless backend only)
  *   output-remove NAME      unplug an output
  *   reload                  re-read the config file
- *   cube ANGLE|release      hold the cube zoomed out at ANGLE degrees
  *   fullscreen TITLE        toggle a window's fullscreen state
- *   hud on|off|toggle       frame-time overlay
  *   damage                  redraw everything (tests compare against it)
  *   stats                   "ok N" then per output: name frames=N
  *                           partial=N scanouts=N skipped=N mode=M damage=F
@@ -37,6 +56,7 @@
  */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <json-c/json.h>
 #include <stdarg.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -57,6 +77,8 @@ struct ipc_client {
 	size_t len;
 	bool waiting_idle;
 	bool eof; /* peer finished sending; close once everything is answered */
+	bool dead; /* a write failed: closed at the next chance */
+	uint32_t events; /* subscribed event types (EV_*), 0 = none */
 	uint64_t idle_after; /* reply once tick_count passes this */
 };
 
@@ -69,11 +91,49 @@ static struct {
 	uint64_t tick_count;
 } ipc = { .fd = -1 };
 
+enum {
+	EV_WORKSPACE = 1 << 0,
+	EV_WINDOW = 1 << 1,
+	EV_EFFECT = 1 << 2,
+	EV_CONFIG = 1 << 3,
+	EV_ALL = (1 << 4) - 1,
+};
+static const char *const event_names[] = { "workspace", "window", "effect", "config" };
+
 static void client_destroy(struct ipc_client *c) {
 	wl_list_remove(&c->link);
 	wl_event_source_remove(c->source);
 	close(c->fd);
 	free(c);
+}
+
+static void send_all(struct ipc_client *c, const char *data, size_t n) {
+	/* replies are small and clients read them: a blocking write is fine */
+	while (n > 0 && !c->dead) {
+		ssize_t w = send(c->fd, data, n, MSG_NOSIGNAL);
+		if (w < 0 && errno == EINTR) {
+			continue;
+		}
+		if (w <= 0) {
+			wlr_log(WLR_DEBUG, "ipc: write failed: %s", strerror(errno));
+			c->dead = true;
+			return;
+		}
+		data += w;
+		n -= w;
+	}
+}
+
+/* prefix, then text, then a newline: for replies of any length */
+static void reply_text(struct ipc_client *c, const char *prefix, const char *text) {
+	send_all(c, prefix, strlen(prefix));
+	send_all(c, text, strlen(text));
+	send_all(c, "\n", 1);
+}
+
+static void reply_json(struct ipc_client *c, struct json_object *obj) {
+	reply_text(c, "", json_object_to_json_string_ext(obj, JSON_C_TO_STRING_PLAIN));
+	json_object_put(obj);
 }
 
 static void reply(struct ipc_client *c, const char *fmt, ...) {
@@ -89,17 +149,7 @@ static void reply(struct ipc_client *c, const char *fmt, ...) {
 		n = sizeof(line) - 2;
 	}
 	line[n++] = '\n';
-	/* replies are small; a blocking client socket is fine */
-	if (write(c->fd, line, n) < 0) {
-		wlr_log(WLR_DEBUG, "ipc: write failed: %s", strerror(errno));
-	}
-}
-
-static double on_off(const char *arg, double current) {
-	if (!arg || !strcmp(arg, "toggle")) {
-		return current > 0 ? 0 : 1;
-	}
-	return !strcmp(arg, "on") ? 1 : 0;
+	send_all(c, line, n);
 }
 
 static const char *title_of(struct wz_view *v) {
@@ -178,6 +228,281 @@ static void list_outputs(struct ipc_client *c) {
 	}
 }
 
+/* ------------------------------------------------------------------ JSON */
+
+static struct json_object *window_json(struct wz_view *v) {
+	struct wz_server *s = ipc.server;
+	struct json_object *o = json_object_new_object();
+	struct wlr_box g = view_geo(v);
+	const char *app = v->xdg ? v->xdg->app_id : v->xw->class;
+	json_object_object_add(o, "id", json_object_new_int64(v->id));
+	json_object_object_add(o, "title", json_object_new_string(title_of(v)));
+	json_object_object_add(o, "app_id", json_object_new_string(app ? app : ""));
+	json_object_object_add(o, "workspace", json_object_new_int(v->ws));
+	json_object_object_add(o, "x", json_object_new_int(g.x));
+	json_object_object_add(o, "y", json_object_new_int(g.y));
+	json_object_object_add(o, "width", json_object_new_int(g.width));
+	json_object_object_add(o, "height", json_object_new_int(g.height));
+	json_object_object_add(o, "mapped", json_object_new_boolean(v->mapped));
+	json_object_object_add(o, "focused", json_object_new_boolean(focused_view(s) == v));
+	json_object_object_add(o, "minimized", json_object_new_boolean(v->minimized));
+	json_object_object_add(o, "maximized", json_object_new_boolean(v->maximized));
+	json_object_object_add(o, "fullscreen", json_object_new_boolean(v->fullscreen));
+	json_object_object_add(o, "xwayland", json_object_new_boolean(v->xw != NULL));
+	json_object_object_add(o, "opacity", json_object_new_double(v->opacity));
+	return o;
+}
+
+static struct json_object *output_json(struct wz_output *o) {
+	struct wlr_output *wo = o->wlr_output;
+	struct json_object *j = json_object_new_object();
+	json_object_object_add(j, "name", json_object_new_string(wo->name));
+	json_object_object_add(j, "x", json_object_new_int(o->box.x));
+	json_object_object_add(j, "y", json_object_new_int(o->box.y));
+	json_object_object_add(j, "width", json_object_new_int(o->box.width));
+	json_object_object_add(j, "height", json_object_new_int(o->box.height));
+	json_object_object_add(j, "scale", json_object_new_double(wo->scale));
+	json_object_object_add(j, "transform",
+		json_object_new_string(output_transform_name(wo->transform)));
+	json_object_object_add(j, "enabled", json_object_new_boolean(wo->enabled));
+	return j;
+}
+
+/* "expo=1 zoom=1.00" -> { "expo": "1", "zoom": "1.00" } in obj */
+static void add_status(struct json_object *obj, const char *status) {
+	char buf[512];
+	snprintf(buf, sizeof(buf), "%s", status);
+	for (char *save, *kv = strtok_r(buf, " ", &save); kv; kv = strtok_r(NULL, " ", &save)) {
+		char *eq = strchr(kv, '=');
+		if (eq) {
+			*eq = '\0';
+			json_object_object_add(obj, kv, json_object_new_string(eq + 1));
+		}
+	}
+}
+
+static void effects_status(struct wz_server *s, char *buf, size_t len) {
+	buf[0] = '\0';
+	for (int i = 0; i < effects_count(); i++) {
+		struct wz_effect *fx = effect_at(i);
+		char one[128] = "";
+		if (fx->status) {
+			fx->status(s, one, sizeof(one));
+		}
+		if (one[0] && strlen(buf) + strlen(one) + 2 < len) {
+			strcat(buf, one);
+			strcat(buf, " ");
+		}
+	}
+}
+
+static struct json_object *state_json(struct wz_server *s) {
+	struct json_object *o = json_object_new_object();
+	struct wz_view *f = focused_view(s);
+	json_object_object_add(o, "workspace", json_object_new_int(s->ws));
+	json_object_object_add(o, "workspaces", json_object_new_int(s->num_ws));
+	json_object_object_add(o, "locked", json_object_new_boolean(s->locked));
+	json_object_object_add(o, "focus", f ? json_object_new_int64(f->id) : NULL);
+	char st[512];
+	effects_status(s, st, sizeof(st));
+	struct json_object *fx = json_object_new_object();
+	add_status(fx, st);
+	json_object_object_add(o, "effects", fx);
+	return o;
+}
+
+static struct json_object *ok_json(void) {
+	struct json_object *o = json_object_new_object();
+	json_object_object_add(o, "ok", json_object_new_boolean(true));
+	return o;
+}
+
+static struct json_object *error_json(const char *msg) {
+	struct json_object *o = json_object_new_object();
+	json_object_object_add(o, "ok", json_object_new_boolean(false));
+	json_object_object_add(o, "error", json_object_new_string(msg));
+	return o;
+}
+
+static const char *jstr(struct json_object *req, const char *key) {
+	struct json_object *v;
+	return json_object_object_get_ex(req, key, &v) && json_object_is_type(v, json_type_string) ?
+		json_object_get_string(v) : NULL;
+}
+
+/* An option value from JSON in config-file syntax. */
+static void value_text(struct json_object *v, char *buf, size_t len) {
+	switch (json_object_get_type(v)) {
+	case json_type_boolean:
+		snprintf(buf, len, "%s", json_object_get_boolean(v) ? "yes" : "no");
+		break;
+	case json_type_int:
+		snprintf(buf, len, "%lld", (long long)json_object_get_int64(v));
+		break;
+	case json_type_double:
+		snprintf(buf, len, "%.17g", json_object_get_double(v));
+		break;
+	case json_type_string:
+		snprintf(buf, len, "%s", json_object_get_string(v));
+		break;
+	default:
+		buf[0] = '\0';
+		break;
+	}
+}
+
+static uint32_t parse_events(struct json_object *arr) {
+	if (!arr || !json_object_is_type(arr, json_type_array)) {
+		return EV_ALL;
+	}
+	uint32_t mask = 0;
+	for (size_t i = 0; i < json_object_array_length(arr); i++) {
+		const char *name = json_object_get_string(json_object_array_get_idx(arr, i));
+		for (int k = 0; name && k < 4; k++) {
+			if (!strcmp(name, event_names[k])) {
+				mask |= 1u << k;
+			}
+		}
+	}
+	return mask;
+}
+
+static void run_json(struct ipc_client *c, const char *line) {
+	struct wz_server *s = ipc.server;
+	struct json_object *req = json_tokener_parse(line);
+	const char *cmd = req ? jstr(req, "command") : NULL;
+	if (!cmd) {
+		reply_json(c, error_json(req ? "no command" : "invalid JSON"));
+		json_object_put(req);
+		return;
+	}
+	struct json_object *res = NULL;
+	if (!strcmp(cmd, "windows")) {
+		res = ok_json();
+		struct json_object *arr = json_object_new_array();
+		struct wz_view *v;
+		wl_list_for_each(v, &s->views, link) {
+			json_object_array_add(arr, window_json(v));
+		}
+		json_object_object_add(res, "windows", arr);
+	} else if (!strcmp(cmd, "outputs")) {
+		res = ok_json();
+		struct json_object *arr = json_object_new_array();
+		struct wz_output *o;
+		wl_list_for_each(o, &s->outputs, link) {
+			json_object_array_add(arr, output_json(o));
+		}
+		json_object_object_add(res, "outputs", arr);
+	} else if (!strcmp(cmd, "state")) {
+		res = state_json(s);
+		json_object_object_add(res, "ok", json_object_new_boolean(true));
+	} else if (!strcmp(cmd, "effects")) {
+		res = ok_json();
+		struct json_object *arr = json_object_new_array();
+		for (int i = 0; i < effects_count(); i++) {
+			json_object_array_add(arr, effect_json(s, effect_at(i)));
+		}
+		json_object_object_add(res, "effects", arr);
+		if (s->cfg.path) {
+			json_object_object_add(res, "config", json_object_new_string(s->cfg.path));
+		}
+	} else if (!strcmp(cmd, "set")) {
+		const char *effect = jstr(req, "effect"), *option = jstr(req, "option");
+		struct json_object *jv;
+		char value[256];
+		const char *err = "want effect and value";
+		if (effect && json_object_object_get_ex(req, "value", &jv)) {
+			value_text(jv, value, sizeof(value));
+			res = effect_set(s, effect, option, value, &err) ? ok_json() : NULL;
+		}
+		if (!res) {
+			res = error_json(err);
+		}
+	} else if (!strcmp(cmd, "workspace")) {
+		struct json_object *jv;
+		if (json_object_object_get_ex(req, "index", &jv)) {
+			workspace_switch(s, json_object_get_int(jv), NULL);
+			res = ok_json();
+		} else {
+			res = error_json("want index");
+		}
+	} else if (!strcmp(cmd, "action")) {
+		const char *name = jstr(req, "name");
+		res = name && effects_action(s, name, jstr(req, "arg")) ? ok_json() :
+			error_json("no such action, or its effect is off");
+	} else if (!strcmp(cmd, "reload")) {
+		config_reload(s);
+		res = ok_json();
+	} else if (!strcmp(cmd, "subscribe")) {
+		struct json_object *ev = NULL;
+		json_object_object_get_ex(req, "events", &ev);
+		c->events |= parse_events(ev);
+		res = ok_json();
+	} else {
+		res = error_json("unknown command");
+	}
+	json_object_put(req);
+	reply_json(c, res);
+}
+
+/* ---------------------------------------------------------------- events */
+
+static void broadcast(uint32_t type, struct json_object *ev) {
+	const char *text = json_object_to_json_string_ext(ev, JSON_C_TO_STRING_PLAIN);
+	struct ipc_client *c;
+	wl_list_for_each(c, &ipc.clients, link) {
+		if ((c->events & type) && !c->dead) {
+			reply_text(c, "", text);
+		}
+	}
+	json_object_put(ev);
+}
+
+static struct json_object *event(const char *name) {
+	struct json_object *o = json_object_new_object();
+	json_object_object_add(o, "event", json_object_new_string(name));
+	return o;
+}
+
+void ipc_event_workspace(struct wz_server *s) {
+	if (!ipc.server) {
+		return;
+	}
+	struct json_object *e = event("workspace");
+	json_object_object_add(e, "workspace", json_object_new_int(s->ws));
+	json_object_object_add(e, "workspaces", json_object_new_int(s->num_ws));
+	broadcast(EV_WORKSPACE, e);
+}
+
+void ipc_event_window(struct wz_server *s, struct wz_view *v, const char *change) {
+	if (!ipc.server) {
+		return;
+	}
+	struct json_object *e = event("window");
+	json_object_object_add(e, "change", json_object_new_string(change));
+	json_object_object_add(e, "window", window_json(v));
+	broadcast(EV_WINDOW, e);
+}
+
+void ipc_event_effect(struct wz_server *s, const struct wz_effect *fx) {
+	if (!ipc.server) {
+		return;
+	}
+	struct json_object *e = event("effect");
+	json_object_object_add(e, "effect", effect_json(s, fx));
+	broadcast(EV_EFFECT, e);
+}
+
+void ipc_event_config(struct wz_server *s) {
+	if (!ipc.server) {
+		return;
+	}
+	struct json_object *e = event("config");
+	json_object_object_add(e, "path",
+		s->cfg.path ? json_object_new_string(s->cfg.path) : NULL);
+	broadcast(EV_CONFIG, e);
+}
+
 /* The rest of the line after the first n words. */
 static char *rest_after(char *line_copy, int n) {
 	char *p = line_copy;
@@ -191,6 +516,10 @@ static char *rest_after(char *line_copy, int n) {
 static void run_command(struct ipc_client *c, char *line) {
 	struct wz_server *s = ipc.server;
 	line[strcspn(line, "\r")] = '\0';
+	if (line[strspn(line, " \t")] == '{') {
+		run_json(c, line);
+		return;
+	}
 	char copy[1024];
 	snprintf(copy, sizeof(copy), "%s", line);
 	char *cmd = strtok(line, " \t");
@@ -200,29 +529,53 @@ static void run_command(struct ipc_client *c, char *line) {
 		reply(c, "error empty command");
 		return;
 	}
-	if (!strcmp(cmd, "expo")) {
-		if ((on_off(arg, s->expo_target) > 0) != (s->expo_target > 0)) {
-			wz_expo_toggle(s);
+	struct wz_effect *fx_act = effect_for_action(cmd);
+	if (fx_act) {
+		if (!fx_on(s, fx_act)) {
+			reply(c, "error effect %s is off", fx_act->name);
+			return;
 		}
-	} else if (!strcmp(cmd, "scale")) {
-		if ((on_off(arg, s->scale_target) > 0) != (s->scale_target > 0)) {
-			wz_scale_toggle(s);
+		if (!effects_action(s, cmd, arg)) {
+			reply(c, "error %s: bad argument", cmd);
+			return;
 		}
+	} else if (!strcmp(cmd, "effects")) {
+		char *json = effects_json(s);
+		reply_text(c, "ok ", json);
+		free(json);
+		return;
+	} else if (!strcmp(cmd, "effect") && arg && arg2) {
+		struct wz_effect *fx = effect_find(arg);
+		const char *err = "no such effect";
+		const char *value = !strcmp(arg2, "toggle") ? (fx_on(s, fx) ? "no" : "yes") :
+			!strcmp(arg2, "on") ? "yes" : !strcmp(arg2, "off") ? "no" : arg2;
+		if (!fx || !effect_set(s, arg, NULL, value, &err)) {
+			reply(c, "error %s", err);
+			return;
+		}
+	} else if (!strcmp(cmd, "set") && arg && arg2) {
+		const char *err;
+		char *value = rest_after(copy, 3);
+		if (!value || !effect_set(s, arg, arg2, value, &err)) {
+			reply(c, "error %s", value ? err : "set EFFECT OPTION VALUE");
+			return;
+		}
+	} else if (!strcmp(cmd, "subscribe")) {
+		uint32_t mask = 0;
+		for (char *t = arg; t; t = arg2, arg2 = arg2 ? strtok(NULL, " \t") : NULL) {
+			for (int k = 0; k < 4; k++) {
+				if (!strcmp(t, event_names[k])) {
+					mask |= 1u << k;
+				}
+			}
+		}
+		c->events |= mask ? mask : EV_ALL;
+		reply(c, "ok");
+		return;
 	} else if (!strcmp(cmd, "workspace") && arg) {
 		workspace_switch(s, atoi(arg), NULL);
 	} else if (!strcmp(cmd, "rotate") && arg) {
 		workspace_rotate(s, !strcmp(arg, "left") ? -1 : 1, false);
-	} else if (!strcmp(cmd, "zoom") && arg) {
-		s->zoom_target = clampd(atof(arg), 1, 16);
-	} else if (!strcmp(cmd, "cube") && arg) {
-		if (!strcmp(arg, "release")) {
-			cube_drag_end(s);
-		} else { /* hold the cube zoomed out at an angle (tests, screenshots) */
-			s->cube_held = true;
-			s->cube_angle = s->cube_angle_target = atof(arg);
-			s->cube_zoom = 1;
-			server_damage(s);
-		}
 	} else if (!strcmp(cmd, "reload")) {
 		config_reload(s);
 	} else if (!strcmp(cmd, "windows")) {
@@ -236,8 +589,6 @@ static void run_command(struct ipc_client *c, char *line) {
 		return;
 	} else if (!strcmp(cmd, "damage")) {
 		server_damage(s);
-	} else if (!strcmp(cmd, "hud")) {
-		hud_toggle(s, on_off(arg, s->hud) > 0);
 	} else if (!strcmp(cmd, "fullscreen") && arg) {
 		struct wz_view *v = find_view(rest_after(copy, 1));
 		if (!v) {
@@ -247,10 +598,11 @@ static void run_command(struct ipc_client *c, char *line) {
 		view_set_fullscreen(v, !v->fullscreen);
 	} else if (!strcmp(cmd, "state")) {
 		struct wz_view *f = focused_view(s);
-		reply(c, "ok ws=%d workspaces=%d expo=%d scale=%d locked=%d lock_client=%d "
-			"zoom=%.2f cursor=%.0f,%.0f idle_inhibited=%d focus=%s", s->ws, s->num_ws,
-			s->expo_target > 0, s->scale_target > 0, s->locked, s->lock != NULL,
-			s->zoom_target, s->cursor->x, s->cursor->y, s->idle_inhibited,
+		char st[512];
+		effects_status(s, st, sizeof(st));
+		reply(c, "ok ws=%d workspaces=%d %slocked=%d lock_client=%d "
+			"cursor=%.0f,%.0f idle_inhibited=%d focus=%s", s->ws, s->num_ws, st,
+			s->locked, s->lock != NULL, s->cursor->x, s->cursor->y, s->idle_inhibited,
 			f ? title_of(f) : "");
 		return;
 	} else if (!strcmp(cmd, "move") && arg && arg2) {
@@ -317,7 +669,8 @@ static bool process_buffer(struct ipc_client *c) {
 		reply(c, "error line too long");
 		c->len = 0;
 	}
-	if (c->eof && !c->waiting_idle) {
+	/* subscribers stay after they stop sending: events go on */
+	if (c->dead || (c->eof && !c->waiting_idle && !c->events)) {
 		client_destroy(c);
 		return false;
 	}
@@ -331,9 +684,13 @@ static int client_readable(int fd, uint32_t mask, void *data) {
 		n = read(fd, c->buf + c->len, sizeof(c->buf) - 1 - c->len);
 	}
 	if (n <= 0) {
-		/* stop polling, but still answer what was already sent */
+		/* stop polling, but still answer what was already sent; a
+		 * subscriber that hung up (an error, not a half-close) is gone */
 		c->eof = true;
 		wl_event_source_fd_update(c->source, 0);
+		if ((mask & (WL_EVENT_ERROR | WL_EVENT_HANGUP)) && c->events) {
+			c->dead = true;
+		}
 	} else {
 		c->len += n;
 		c->buf[c->len] = '\0';
@@ -363,6 +720,10 @@ void ipc_frame_tick(struct wz_server *s) {
 	}
 	struct ipc_client *c, *tmp;
 	wl_list_for_each_safe(c, tmp, &ipc.clients, link) {
+		if (c->dead && !c->waiting_idle) {
+			client_destroy(c); /* a subscriber that went away */
+			continue;
+		}
 		if (c->waiting_idle && ipc.tick_count > c->idle_after) {
 			c->waiting_idle = false;
 			reply(c, "ok");

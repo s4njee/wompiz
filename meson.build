@@ -24,6 +24,7 @@ pixman = dependency('pixman-1')
 libinput = dependency('libinput')
 pangocairo = dependency('pangocairo')
 gdk_pixbuf = dependency('gdk-pixbuf-2.0')
+jsonc = dependency('json-c')
 math = cc.find_library('m')
 
 scanner = find_program('wayland-scanner')
@@ -42,14 +43,25 @@ foreach p : protocols
 endforeach
 
 wompiz = executable('wompiz',
-  ['src/main.c', 'src/render.c', 'src/wobbly.c', 'src/ipc.c', 'src/config.c',
+  ['src/main.c', 'src/damage.c', 'src/view.c', 'src/xdg.c', 'src/xwayland.c',
+   'src/layer.c', 'src/cursor.c', 'src/workspace.c', 'src/keybind.c',
+   'src/render.c', 'src/wobbly.c', 'src/ipc.c', 'src/config.c',
    'src/output.c', 'src/input.c', 'src/session.c', 'src/deco.c',
-   'src/wallpaper.c'] + proto_src,
+   'src/wallpaper.c', 'src/gl.c', 'src/effect.c',
+   # effects register themselves: adding one is adding its file here
+   'src/effects/shadows.c', 'src/effects/wobbly.c', 'src/effects/open_close.c',
+   'src/effects/zoom.c', 'src/effects/scale.c', 'src/effects/expo.c',
+   'src/effects/cube.c', 'src/effects/hud.c', 'src/effects/dim_inactive.c'] + proto_src,
   dependencies: [wlroots, wayland_server, xkbcommon, glesv2, egl, pixman, xcb, xcb_icccm,
-    libinput, pangocairo, gdk_pixbuf, math],
+    libinput, pangocairo, gdk_pixbuf, jsonc, math],
   install: true)
 
 executable('wompizctl', 'tools/wompizctl.c', install: true)
+# the settings app (Python, GTK 4, libadwaita): needs nothing to build
+install_data('tools/wompiz-settings', install_dir: get_option('bindir'),
+  install_mode: 'rwxr-xr-x')
+install_data('wompiz-settings.desktop',
+  install_dir: get_option('datadir') / 'applications')
 
 install_data('wompiz.desktop',
   install_dir: get_option('datadir') / 'wayland-sessions')

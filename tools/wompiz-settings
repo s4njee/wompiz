@@ -1,0 +1,553 @@
+#!/usr/bin/env python3
+"""wompiz settings: turn effects on and off and change their options.
+
+In the spirit of CCSM: the app knows nothing about any effect. It asks
+wompiz for the effect list and each option's type, range and default
+("effects" over the control socket, or "wompiz -E" when wompiz isn't
+running) and builds its pages from that, so a new effect shows up here
+without a change to this file.
+
+Changes apply at once over the socket and are saved to the config file
+(~/.config/wompiz/config): [effects] NAME = yes|no, and [NAME] OPTION = VALUE.
+The file is edited in place: comments and everything else in it stay.
+
+Without a display it can also be scripted:
+
+    wompiz-settings --list
+    wompiz-settings --enable wobbly no
+    wompiz-settings --set cube reflection no
+    wompiz-settings --reset cube reflection
+"""
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+
+APP_ID = "io.github.wompiz.Settings"
+
+
+# ------------------------------------------------------------ talking to wompiz
+
+def socket_path():
+    path = os.environ.get("WOMPIZ_SOCK")
+    if path:
+        return path
+    rt, wd = os.environ.get("XDG_RUNTIME_DIR"), os.environ.get("WAYLAND_DISPLAY")
+    return os.path.join(rt, f"wompiz.{wd}.sock") if rt and wd else None
+
+
+def request(req, timeout=3):
+    """Sends one JSON request to wompiz; returns the reply, or None if it
+    isn't running."""
+    path = socket_path()
+    if not path or not os.path.exists(path):
+        return None
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(timeout)
+            s.connect(path)
+            s.sendall(json.dumps(req).encode() + b"\n")
+            buf = b""
+            while not buf.endswith(b"\n"):
+                chunk = s.recv(65536)
+                if not chunk:
+                    break
+                buf += chunk
+        return json.loads(buf)
+    except (OSError, ValueError):
+        return None
+
+
+def load_effects():
+    """(effects, config path, live): from the running wompiz, else from
+    "wompiz -E", which reads the config file the same way."""
+    res = request({"command": "effects"})
+    if res and res.get("ok"):
+        return res["effects"], res.get("config"), True
+    binary = os.environ.get("WOMPIZ_BIN") or shutil.which("wompiz")
+    if binary:
+        try:
+            out = subprocess.run([binary, "-E"], capture_output=True, text=True,
+                                 timeout=10, check=True).stdout
+            res = json.loads(out)
+            return res["effects"], res.get("config"), False
+        except (OSError, subprocess.SubprocessError, ValueError, KeyError):
+            pass
+    return None, None, False
+
+
+def default_config_path():
+    if "WOMPIZ_CONFIG" in os.environ:
+        return os.environ["WOMPIZ_CONFIG"] or None
+    base = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+    return os.path.join(base, "wompiz", "config")
+
+
+# ------------------------------------------------------------- the config file
+
+class ConfigFile:
+    """Edits wompiz's INI file in place, keeping comments and order. Later
+    lines win in wompiz, so the last matching key is the one changed."""
+
+    def __init__(self, path):
+        self.path = path
+        try:
+            with open(path) as f:
+                self.lines = f.read().splitlines()
+            self.existed = True
+        except FileNotFoundError:
+            self.lines = []
+            self.existed = False
+
+    @staticmethod
+    def _section_of(line):
+        s = line.strip()
+        if s.startswith("[") and s.endswith("]"):
+            return s[1:-1].strip()
+        return None
+
+    @staticmethod
+    def _key_of(line):
+        s = line.strip()
+        if not s or s[0] in "#;[" or "=" not in s:
+            return None
+        return s.split("=", 1)[0].strip()
+
+    def _sections(self, name):
+        """(start, end) line ranges of every [name] section."""
+        out, start = [], None
+        for i, line in enumerate(self.lines + ["[]"]):
+            sec = self._section_of(line)
+            if sec is None:
+                continue
+            if start is not None:
+                out.append((start, i))
+                start = None
+            if sec == name:
+                start = i
+        return out
+
+    def get(self, section, key):
+        value = None
+        for start, end in self._sections(section):
+            for line in self.lines[start + 1:end]:
+                if self._key_of(line) == key:
+                    value = line.split("=", 1)[1].split(" ;")[0].strip()
+        return value
+
+    def set(self, section, key, value):
+        sections = self._sections(section)
+        for start, end in reversed(sections):
+            for i in range(end - 1, start, -1):
+                line = self.lines[i]
+                if self._key_of(line) == key:
+                    indent = line[:len(line) - len(line.lstrip())]
+                    rest = line.split("=", 1)[1]
+                    comment = " ;" + rest.split(" ;", 1)[1] if " ;" in rest else ""
+                    self.lines[i] = f"{indent}{key} = {value}{comment}"
+                    return
+        if sections:
+            start, end = sections[-1]
+            at = end
+            while at > start + 1 and not self.lines[at - 1].strip():
+                at -= 1  # after the section's last line, before blank lines
+            self.lines.insert(at, f"{key} = {value}")
+            return
+        if self.lines and self.lines[-1].strip():
+            self.lines.append("")
+        self.lines += [f"[{section}]", f"{key} = {value}"]
+
+    def remove(self, section, key):
+        for start, end in reversed(self._sections(section)):
+            for i in range(end - 1, start, -1):
+                if self._key_of(self.lines[i]) == key:
+                    del self.lines[i]
+
+    def save(self):
+        os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
+        tmp = self.path + ".tmp"
+        with open(tmp, "w") as f:
+            f.write("\n".join(self.lines) + "\n")
+        os.replace(tmp, self.path)  # one change for wompiz's file watcher
+        created, self.existed = not self.existed, True
+        return created
+
+
+def format_value(opt, value):
+    """A value as the config file writes it."""
+    if opt["type"] == "bool":
+        return "yes" if value else "no"
+    if opt["type"] == "int":
+        return str(int(round(value)))
+    if opt["type"] == "float":
+        return f"{value:g}"
+    return str(value)
+
+
+class Settings:
+    """What the app (and --set) does: change wompiz now, and save it."""
+
+    def __init__(self):
+        self.effects, path, self.live = load_effects()
+        self.config_path = path or default_config_path()
+
+    def effect(self, name):
+        for e in self.effects or []:
+            if e["name"] == name:
+                return e
+        raise KeyError(f"no effect '{name}'")
+
+    @staticmethod
+    def option(effect, name):
+        for o in effect["options"]:
+            if o["name"] == name:
+                return o
+        raise KeyError(f"{effect['name']} has no option '{name}'")
+
+    def _save(self, change):
+        if not self.config_path:
+            return "not saved: WOMPIZ_CONFIG is empty"
+        cfg = ConfigFile(self.config_path)
+        change(cfg)
+        try:
+            created = cfg.save()
+        except OSError as e:
+            return f"cannot save {self.config_path}: {e.strerror}"
+        if created and self.live:
+            request({"command": "reload"})  # wompiz may not watch a new file
+        return None
+
+    def _apply(self, req):
+        if not self.live:
+            return None
+        res = request(req)
+        if res is None:
+            self.live = False
+            return None
+        return None if res.get("ok") else res.get("error", "failed")
+
+    def set_enabled(self, name, on):
+        e = self.effect(name)
+        err = self._apply({"command": "set", "effect": name, "value": on})
+        if err:
+            return err
+        e["enabled"] = on
+        return self._save(lambda cfg: cfg.set("effects", name, "yes" if on else "no"))
+
+    def set_option(self, name, option, value):
+        """value: as typed (bool, number, or text such as "#ff8800")."""
+        e = self.effect(name)
+        o = self.option(e, option)
+        text = format_value(o, value)
+        err = self._apply({"command": "set", "effect": name, "option": option,
+                           "value": text})
+        if err:
+            return err
+        o["value"] = value
+        return self._save(lambda cfg: cfg.set(name, option, text))
+
+    def reset_option(self, name, option):
+        e = self.effect(name)
+        o = self.option(e, option)
+        err = self._apply({"command": "set", "effect": name, "option": option,
+                           "value": o["default"]})
+        if err:
+            return err
+        o["value"] = parse_default(o)
+        return self._save(lambda cfg: cfg.remove(name, option))
+
+
+def parse_value(opt, text):
+    """Config-file text -> the value's type (ValueError if it isn't one)."""
+    if opt["type"] == "bool":
+        if text.lower() in ("yes", "true", "on", "1"):
+            return True
+        if text.lower() in ("no", "false", "off", "0"):
+            return False
+        raise ValueError(text)
+    if opt["type"] == "int":
+        return int(text)
+    if opt["type"] == "float":
+        return float(text)
+    return text
+
+
+def parse_default(opt):
+    return parse_value(opt, opt["default"])
+
+
+# --------------------------------------------------------------- command line
+
+def cli(argv):
+    st = Settings()
+    if st.effects is None:
+        print("wompiz-settings: cannot reach wompiz, and no wompiz binary to ask",
+              file=sys.stderr)
+        return 2
+    try:
+        if argv[0] == "--list":
+            for e in st.effects:
+                print(f"{e['name']:12} {'on ' if e['enabled'] else 'off'}  {e['label']}")
+                for o in e["options"]:
+                    print(f"    {o['name']:20} {o['value']!s:10} ({o['type']}, "
+                          f"default {o['default']})")
+            return 0
+        if argv[0] == "--enable" and len(argv) == 3:
+            err = st.set_enabled(argv[1], argv[2] in ("yes", "on", "true", "1"))
+        elif argv[0] == "--set" and len(argv) == 4:
+            opt = st.option(st.effect(argv[1]), argv[2])
+            try:
+                value = parse_value(opt, argv[3])
+            except ValueError:
+                print(f"wompiz-settings: bad value '{argv[3]}' for {argv[2]}", file=sys.stderr)
+                return 1
+            err = st.set_option(argv[1], argv[2], value)
+        elif argv[0] == "--reset" and len(argv) == 3:
+            err = st.reset_option(argv[1], argv[2])
+        else:
+            print(__doc__.strip().split("\n\n")[-1], file=sys.stderr)
+            return 2
+    except KeyError as e:
+        print(f"wompiz-settings: {e.args[0]}", file=sys.stderr)
+        return 1
+    if err:
+        print(f"wompiz-settings: {err}", file=sys.stderr)
+        return 1
+    return 0
+
+
+# ------------------------------------------------------------------------ GUI
+
+def gui():
+    import gi
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("Adw", "1")
+    from gi.repository import Adw, Gdk, Gio, GLib, Gtk
+
+    def rgba_from_hex(text):
+        c = Gdk.RGBA()
+        c.parse(text)
+        return c
+
+    def hex_from_rgba(c):
+        return "#{:02x}{:02x}{:02x}".format(*(round(v * 255) for v in (c.red, c.green, c.blue)))
+
+    class Window(Adw.ApplicationWindow):
+        def __init__(self, app):
+            super().__init__(application=app, title="wompiz Settings",
+                             default_width=560, default_height=680)
+            self.st = Settings()
+            self.updating = False
+            self.rows = {}  # (effect, option) -> refresh function
+            self.switches = {}  # effect -> Gtk.Switch
+            self.toasts = Adw.ToastOverlay()
+            self.nav = Adw.NavigationView()
+            self.toasts.set_child(self.nav)
+            self.set_content(self.toasts)
+            if self.st.effects is None:
+                page = Adw.StatusPage(
+                    icon_name="dialog-warning-symbolic", title="wompiz not found",
+                    description="Start wompiz, or put the wompiz program on your PATH.")
+                self.nav.add(self.page("wompiz Settings", page))
+                return
+            self.nav.add(self.page("wompiz Settings", self.main_page(), main=True))
+            self.subscribe()
+
+        # ---- pages
+
+        def page(self, title, content, main=False):
+            view = Adw.ToolbarView()
+            header = Adw.HeaderBar()
+            if main:
+                self.title = Adw.WindowTitle(title=title)
+                header.set_title_widget(self.title)
+                self.update_subtitle()
+            view.add_top_bar(header)
+            view.set_content(content)
+            return Adw.NavigationPage(title=title, child=view)
+
+        def update_subtitle(self):
+            self.title.set_subtitle("Changes apply now" if self.st.live else
+                                    "wompiz isn't running: changes apply when it starts")
+
+        def main_page(self):
+            prefs = Adw.PreferencesPage()
+            groups = {}
+            for e in self.st.effects:
+                cat = e.get("category") or "Other"
+                if cat not in groups:
+                    groups[cat] = Adw.PreferencesGroup(title=cat)
+                    prefs.add(groups[cat])
+                row = Adw.ActionRow(title=e["label"], subtitle=e["description"])
+                sw = Gtk.Switch(active=e["enabled"], valign=Gtk.Align.CENTER)
+                sw.connect("notify::active", self.on_enable, e["name"])
+                self.switches[e["name"]] = sw
+                row.add_suffix(sw)
+                if e["options"]:
+                    row.add_suffix(Gtk.Image(icon_name="go-next-symbolic"))
+                    row.set_activatable(True)
+                    row.connect("activated", self.open_effect, e["name"])
+                else:
+                    row.set_activatable_widget(sw)
+                groups[cat].add(row)
+            if self.st.config_path:
+                foot = Adw.PreferencesGroup(description=f"Saved to {self.st.config_path}")
+                prefs.add(foot)
+            return prefs
+
+        def open_effect(self, row, name):
+            e = self.st.effect(name)
+            prefs = Adw.PreferencesPage()
+            group = Adw.PreferencesGroup(title=e["label"], description=e["description"])
+            prefs.add(group)
+            for o in e["options"]:
+                group.add(self.option_row(e, o))
+            self.nav.push(self.page(e["label"], prefs))
+
+        def option_row(self, e, o):
+            name, t = e["name"], o["type"]
+            sub = o.get("description") or ""
+            reset = Gtk.Button(icon_name="edit-undo-symbolic", valign=Gtk.Align.CENTER,
+                               tooltip_text=f"Back to {o['default']}")
+            reset.add_css_class("flat")
+            if t == "bool":
+                row = Adw.SwitchRow(title=o["label"], subtitle=sub)
+                get, put = row.get_active, row.set_active
+                row.connect("notify::active", lambda *a: self.on_option(name, o, get()))
+            elif t in ("int", "float"):
+                lo, hi = o.get("min", 0), o.get("max", 100)
+                if t == "int":
+                    step = 1
+                else:  # about a hundred steps from end to end
+                    step = 10 ** (len(str(int(hi - lo))) - 3) if hi - lo >= 10 else 0.01
+                digits = 0 if step >= 1 else 2
+                row = Adw.SpinRow.new_with_range(lo, hi, step)
+                row.set_title(o["label"])
+                row.set_subtitle(sub)
+                row.set_digits(digits)
+                get = (lambda: int(row.get_value())) if t == "int" else row.get_value
+                put = row.set_value
+                row.connect("notify::value", lambda *a: self.on_option(name, o, get()))
+            elif t == "color":
+                row = Adw.ActionRow(title=o["label"], subtitle=sub)
+                button = Gtk.ColorDialogButton(dialog=Gtk.ColorDialog(with_alpha=False),
+                                               valign=Gtk.Align.CENTER)
+                row.add_suffix(button)
+                get = lambda: hex_from_rgba(button.get_rgba())  # noqa: E731
+                put = lambda v: button.set_rgba(rgba_from_hex(v))  # noqa: E731
+                button.connect("notify::rgba", lambda *a: self.on_option(name, o, get()))
+            elif t == "choice":
+                choices = o.get("choices", [])
+                row = Adw.ComboRow(title=o["label"], subtitle=sub,
+                                   model=Gtk.StringList.new(choices))
+                get = lambda: choices[row.get_selected()]  # noqa: E731
+                put = lambda v: row.set_selected(choices.index(v) if v in choices else 0)  # noqa: E731
+                row.connect("notify::selected", lambda *a: self.on_option(name, o, get()))
+            else:
+                row = Adw.EntryRow(title=o["label"], show_apply_button=True)
+                get, put = row.get_text, row.set_text
+                row.connect("apply", lambda *a: self.on_option(name, o, get()))
+            row.add_suffix(reset)
+
+            def refresh():
+                self.updating = True
+                put(o["value"])
+                self.updating = False
+                reset.set_visible(o["value"] != parse_default(o))
+
+            def on_reset(*a):
+                self.report(self.st.reset_option(name, o["name"]))
+                refresh()
+
+            reset.connect("clicked", on_reset)
+            self.rows[(name, o["name"])] = refresh
+            refresh()
+            return row
+
+        # ---- changes
+
+        def report(self, err):
+            self.update_subtitle()
+            if err:
+                self.toasts.add_toast(Adw.Toast(title=err))
+
+        def on_enable(self, sw, pspec, name):
+            if not self.updating:
+                self.report(self.st.set_enabled(name, sw.get_active()))
+
+        def on_option(self, name, o, value):
+            if self.updating:
+                return
+            self.report(self.st.set_option(name, o["name"], value))
+            refresh = self.rows.get((name, o["name"]))
+            if refresh:
+                refresh()
+
+        # ---- changes made elsewhere (wompizctl, the file, keys)
+
+        def subscribe(self):
+            path = socket_path()
+            if not self.st.live or not path:
+                return
+            try:
+                self.sub = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                self.sub.connect(path)
+                self.sub.sendall(b'{"command": "subscribe", "events": ["effect", "config"]}\n')
+            except OSError:
+                return
+            self.sub_buf = b""
+            GLib.io_add_watch(self.sub.fileno(), GLib.PRIORITY_DEFAULT,
+                              GLib.IOCondition.IN | GLib.IOCondition.HUP, self.on_event)
+
+        def on_event(self, fd, cond):
+            data = self.sub.recv(65536) if cond & GLib.IOCondition.IN else b""
+            if not data:
+                self.st.live = False
+                self.update_subtitle()
+                return False
+            self.sub_buf += data
+            changed = False
+            while b"\n" in self.sub_buf:
+                line, self.sub_buf = self.sub_buf.split(b"\n", 1)
+                try:
+                    ev = json.loads(line)
+                except ValueError:
+                    continue
+                changed |= ev.get("event") in ("effect", "config")
+            if changed:
+                self.reload()
+            return True
+
+        def reload(self):
+            effects, _, live = load_effects()
+            if not effects:
+                return
+            fresh = {e["name"]: e for e in effects}
+            for e in self.st.effects:
+                new = fresh.get(e["name"])
+                if not new:
+                    continue
+                e["enabled"] = new["enabled"]
+                vals = {o["name"]: o["value"] for o in new["options"]}
+                for o in e["options"]:
+                    o["value"] = vals.get(o["name"], o["value"])
+                    refresh = self.rows.get((e["name"], o["name"]))
+                    if refresh:
+                        refresh()
+                sw = self.switches.get(e["name"])
+                if sw and sw.get_active() != e["enabled"]:
+                    self.updating = True
+                    sw.set_active(e["enabled"])
+                    self.updating = False
+
+    app = Adw.Application(application_id=APP_ID, flags=Gio.ApplicationFlags.NON_UNIQUE)
+    app.connect("activate", lambda a: Window(a).present())
+    return app.run([sys.argv[0]])
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1:
+        sys.exit(cli(sys.argv[1:]))
+    sys.exit(gui())

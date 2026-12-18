@@ -25,6 +25,14 @@
  *   [autostart]
  *   exec = waybar
  *
+ *   [effects]
+ *   wobbly = no
+ *   [cube]
+ *   reflection = no
+ *
+ * [effects] turns effects on and off; each effect's options are in a
+ * section named after it (src/effects/, and "wompizctl effects").
+ *
  * Lines starting with # or ; are comments, and so is " ; ..." after a value
  * (but not in commands). config.example lists every key.
  */
@@ -230,11 +238,10 @@ static bool parse_action(const char *v, struct wz_binding *b) {
 		{ "none", ACT_NONE }, { "exec", ACT_EXEC }, { "terminal", ACT_TERMINAL },
 		{ "launcher", ACT_LAUNCHER }, { "close", ACT_CLOSE },
 		{ "maximize", ACT_MAXIMIZE }, { "fullscreen", ACT_FULLSCREEN },
-		{ "minimize", ACT_MINIMIZE }, { "expo", ACT_EXPO }, { "scale", ACT_SCALE },
+		{ "minimize", ACT_MINIMIZE },
 		{ "cycle-windows", ACT_CYCLE }, { "workspace", ACT_WORKSPACE },
-		{ "move-to-workspace", ACT_MOVE_TO_WORKSPACE }, { "zoom-in", ACT_ZOOM_IN },
-		{ "zoom-out", ACT_ZOOM_OUT }, { "reload", ACT_RELOAD }, { "quit", ACT_QUIT },
-		{ "hud", ACT_HUD },
+		{ "move-to-workspace", ACT_MOVE_TO_WORKSPACE },
+		{ "reload", ACT_RELOAD }, { "quit", ACT_QUIT },
 	};
 	char name[32];
 	if (sscanf(v, "%31s", name) != 1) {
@@ -243,6 +250,13 @@ static bool parse_action(const char *v, struct wz_binding *b) {
 	const char *arg = v + strlen(name);
 	while (isspace((unsigned char)*arg)) {
 		arg++;
+	}
+	/* an effect's action: "expo", "zoom-in", "hud"... */
+	if (effect_for_action(name)) {
+		b->action = ACT_EFFECT;
+		b->arg = 0;
+		b->cmd = strdup(name);
+		return !*arg;
 	}
 	for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
 		if (strcmp(name, names[i].name)) {
@@ -332,26 +346,6 @@ static void default_bindings(struct wz_config *c) {
 }
 
 /* ------------------------------------------------------------- sections */
-
-static bool set_effects(struct wz_config *c, const char *k, const char *v) {
-	struct {
-		const char *key;
-		bool *field;
-	} fields[] = {
-		{ "wobbly", &c->fx.wobbly }, { "cube", &c->fx.cube },
-		{ "cube_reflection", &c->fx.cube_reflection },
-		{ "open_close", &c->fx.open_close }, { "shadows", &c->fx.shadows },
-		{ "lowres_faces", &c->fx.lowres_faces },
-	};
-	for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); i++) {
-		if (!strcmp(k, fields[i].key)) {
-			int b = parse_bool(v);
-			*fields[i].field = b == 1;
-			return b >= 0;
-		}
-	}
-	return false;
-}
 
 static bool set_decorations(struct wz_config *c, const char *k, const char *v) {
 	if (!strcmp(k, "mode")) {
@@ -496,8 +490,6 @@ static void parse_file(struct wz_config *c, FILE *f, const char *path) {
 			}
 		} else if (!strcmp(section, "keys")) {
 			ok = bind(c, k, v);
-		} else if (!strcmp(section, "effects")) {
-			ok = set_effects(c, k, v);
 		} else if (!strcmp(section, "decorations")) {
 			ok = set_decorations(c, k, v);
 		} else if (!strcmp(section, "wallpaper")) {
@@ -519,9 +511,11 @@ static void parse_file(struct wz_config *c, FILE *f, const char *path) {
 			} else if (!strcmp(k, "import_environment")) {
 				c->import_environment = !strcmp(v, "auto") ? -1 : parse_bool(v);
 				ok = !strcmp(v, "auto") || c->import_environment >= 0;
-			} else if (!strcmp(k, "gestures") || !strcmp(k, "direct_scanout")) {
+			} else if (!strcmp(k, "gestures") || !strcmp(k, "direct_scanout") ||
+					!strcmp(k, "lowres_faces")) {
 				int b = parse_bool(v);
-				*(k[0] == 'g' ? &c->gestures : &c->direct_scanout) = b == 1;
+				*(k[0] == 'g' ? &c->gestures : k[0] == 'd' ? &c->direct_scanout :
+					&c->lowres_faces) = b == 1;
 				ok = b >= 0;
 			} else if (!strcmp(k, "workspaces")) {
 				c->workspaces = atoi(v);
@@ -530,13 +524,14 @@ static void parse_file(struct wz_config *c, FILE *f, const char *path) {
 					c->workspaces = 4;
 				}
 			}
-		} else if (!strcmp(section, "wobbly")) {
-			double *field = !strcmp(k, "spring") ? &c->wob_spring :
-				!strcmp(k, "anchor") ? &c->wob_anchor :
-				!strcmp(k, "friction") ? &c->wob_friction : NULL;
-			if (field) {
-				*field = atof(v);
-				ok = true;
+		} else {
+			/* [effects] and the effects' own sections */
+			int r = effects_config_line(c, section, k, v);
+			ok = r == 1;
+			if (r < 0 && (!strcmp(section, "effects") || effect_find(section))) {
+				wlr_log(WLR_ERROR, "%s:%d: [%s] has no '%s'", path, lineno,
+					section, k);
+				continue;
 			}
 		}
 		if (!ok) {
@@ -570,7 +565,8 @@ static char *pick_command(const char *const *candidates) {
 	return cmd;
 }
 
-static char *default_path(void) {
+/* Where the config file is looked for (it may not exist). */
+char *config_default_path(void) {
 	char buf[4096];
 	const char *env = getenv("WOMPIZ_CONFIG");
 	if (env) {
@@ -610,6 +606,7 @@ void config_free(struct wz_config *c) {
 		free(c->bindings[i].cmd);
 	}
 	free(c->bindings);
+	effects_config_free(c);
 	free(c->deco.font);
 	for (int i = 0; i <= MAX_WS; i++) {
 		free(c->wall.image[i]);
@@ -619,9 +616,7 @@ void config_free(struct wz_config *c) {
 
 void config_load(struct wz_config *c, const char *path) {
 	memset(c, 0, sizeof(*c));
-	c->wob_spring = 380;
-	c->wob_anchor = 30;
-	c->wob_friction = 7;
+	effects_config_init(c);
 	c->anim_speed = 1;
 	c->import_environment = -1;
 	c->gestures = true;
@@ -634,8 +629,7 @@ void config_load(struct wz_config *c, const char *path) {
 	c->touchpad.dwt = 1;
 	c->workspaces = 4;
 	default_bindings(c);
-	c->fx.wobbly = c->fx.cube = c->fx.cube_reflection = true;
-	c->fx.open_close = c->fx.shadows = c->fx.lowres_faces = true;
+	c->lowres_faces = true;
 	c->direct_scanout = true;
 	c->deco.server_side = true;
 	c->deco.title_height = 30;
@@ -648,7 +642,7 @@ void config_load(struct wz_config *c, const char *path) {
 	parse_color("9a9a9a", c->deco.inactive_text);
 	c->wall.mode = WALL_FILL;
 
-	char *p = path ? strdup(path) : default_path();
+	char *p = path ? strdup(path) : config_default_path();
 	FILE *f = p ? fopen(p, "r") : NULL;
 	if (f) {
 		wlr_log(WLR_INFO, "loading config from %s", p);
@@ -662,10 +656,9 @@ void config_load(struct wz_config *c, const char *path) {
 		free(p);
 	}
 
-	/* environment variables win over the file */
-	c->wob_spring = env_double("WOMPIZ_WOBBLY_SPRING", c->wob_spring);
-	c->wob_anchor = env_double("WOMPIZ_WOBBLY_ANCHOR", c->wob_anchor);
-	c->wob_friction = env_double("WOMPIZ_WOBBLY_FRICTION", c->wob_friction);
+	/* environment variables win over the file (WOMPIZ_EFFECT_OPTION for
+	 * effects), then defaults fill the rest */
+	effects_config_finish(c);
 	c->anim_speed = clampd(env_double("WOMPIZ_ANIM_SPEED", c->anim_speed), 0.1, 10);
 	const char *t = getenv("WOMPIZ_TERMINAL"), *l = getenv("WOMPIZ_LAUNCHER");
 	if (t && *t) {
@@ -708,7 +701,11 @@ void config_reload(struct wz_server *s) {
 	workspaces_set_count(s, s->cfg.workspaces);
 	deco_config_changed(s);
 	wallpaper_load(s);
+	if (!effects_config_equal(&old, &s->cfg)) {
+		effects_configure(s);
+	}
 	config_free(&old);
+	ipc_event_config(s);
 	server_damage(s);
 	wlr_log(WLR_INFO, "config reloaded%s%s", s->cfg.path ? " from " : "",
 		s->cfg.path ? s->cfg.path : "");
@@ -722,7 +719,7 @@ static int reload_timer(void *data) {
 static int watch_readable(int fd, uint32_t mask, void *data) {
 	struct wz_server *s = data;
 	char buf[4096] __attribute__((aligned(__alignof__(struct inotify_event))));
-	char *path = s->config_arg ? strdup(s->config_arg) : default_path();
+	char *path = s->config_arg ? strdup(s->config_arg) : config_default_path();
 	const char *base = path ? basename(path) : "";
 	bool ours = false;
 	ssize_t n;
@@ -748,7 +745,7 @@ static int watch_readable(int fd, uint32_t mask, void *data) {
 void config_watch_init(struct wz_server *s) {
 	s->config_watch_fd = -1;
 	s->config_reload_timer = wl_event_loop_add_timer(s->loop, reload_timer, s);
-	char *path = s->config_arg ? strdup(s->config_arg) : default_path();
+	char *path = s->config_arg ? strdup(s->config_arg) : config_default_path();
 	if (!path) {
 		return;
 	}

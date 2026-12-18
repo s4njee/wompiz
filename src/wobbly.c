@@ -6,9 +6,13 @@
  * dragged window lag behind the part you hold.
  */
 #include <math.h>
-#include "wompiz.h"
+#include "wobbly.h"
 
 #define STEP (1.0 / 240.0)
+
+static double clampd(double v, double lo, double hi) {
+	return v < lo ? lo : v > hi ? hi : v;
+}
 
 static void rest_pos(int i, double x, double y, double w, double h,
 		double *ox, double *oy) {
@@ -55,14 +59,14 @@ void wobbly_release(struct wz_wobbly *wob) {
 	wob->grabbed = -1;
 }
 
-static void substep(struct wz_wobbly *wob, const struct wz_config *cfg,
+static void substep(struct wz_wobbly *wob, const struct wz_wobbly_params *cfg,
 		double x, double y, double w, double h) {
 	double fx[WOB_G * WOB_G], fy[WOB_G * WOB_G];
 	double rx[WOB_G * WOB_G], ry[WOB_G * WOB_G];
 	for (int i = 0; i < WOB_G * WOB_G; i++) {
 		rest_pos(i, x, y, w, h, &rx[i], &ry[i]);
-		fx[i] = cfg->wob_anchor * (rx[i] - wob->p[i].x);
-		fy[i] = cfg->wob_anchor * (ry[i] - wob->p[i].y);
+		fx[i] = cfg->anchor * (rx[i] - wob->p[i].x);
+		fy[i] = cfg->anchor * (ry[i] - wob->p[i].y);
 	}
 	/* springs between horizontal and vertical neighbours */
 	for (int gy = 0; gy < WOB_G; gy++) {
@@ -77,14 +81,14 @@ static void substep(struct wz_wobbly *wob, const struct wz_config *cfg,
 				}
 				double dx = (wob->p[j].x - wob->p[i].x) - (rx[j] - rx[i]);
 				double dy = (wob->p[j].y - wob->p[i].y) - (ry[j] - ry[i]);
-				fx[i] += cfg->wob_spring * dx;
-				fy[i] += cfg->wob_spring * dy;
-				fx[j] -= cfg->wob_spring * dx;
-				fy[j] -= cfg->wob_spring * dy;
+				fx[i] += cfg->spring * dx;
+				fy[i] += cfg->spring * dy;
+				fx[j] -= cfg->spring * dx;
+				fy[j] -= cfg->spring * dy;
 			}
 		}
 	}
-	double damp = exp(-cfg->wob_friction * STEP);
+	double damp = exp(-cfg->friction * STEP);
 	for (int i = 0; i < WOB_G * WOB_G; i++) {
 		if (i == wob->grabbed) {
 			wob->p[i].x = wob->pin_x;
@@ -100,7 +104,7 @@ static void substep(struct wz_wobbly *wob, const struct wz_config *cfg,
 }
 
 /* Advances the model. Returns true while it is still moving. */
-bool wobbly_step(struct wz_wobbly *wob, const struct wz_config *cfg, double dt,
+bool wobbly_step(struct wz_wobbly *wob, const struct wz_wobbly_params *cfg, double dt,
 		double x, double y, double w, double h) {
 	if (!wob->active) {
 		return false;

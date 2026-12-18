@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=wompiz Settings
+Comment=Turn wompiz effects on and off and tune them
+Exec=wompiz-settings
+Icon=preferences-desktop-effects
+Categories=Settings;DesktopSettings;GTK;
+Keywords=compiz;effects;wobbly;cube;compositor;
+OnlyShowIn=wompiz;
