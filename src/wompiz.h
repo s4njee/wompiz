@@ -213,6 +213,14 @@ void view_for_each_surface(struct wz_view *view, wlr_surface_iterator_func_t it,
 	void *data);
 int view_height(struct wz_view *view);
 void workspace_switch(struct wz_server *server, int ws, struct wz_view *carry);
+void wz_expo_toggle(struct wz_server *server);
+void wz_scale_toggle(struct wz_server *server);
+bool wz_keybinding(struct wz_server *server, uint32_t sym, uint32_t mods);
+
+/* ipc.c */
+void ipc_init(struct wz_server *server, const char *wayland_display);
+void ipc_frame_tick(struct wz_server *server);
+void ipc_finish(void);
 
 /* wobbly.c */
 void wobbly_start(struct wz_wobbly *wob, double x, double y, double w, double h);

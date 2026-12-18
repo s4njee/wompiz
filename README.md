@@ -104,8 +104,46 @@ managers).
 - Minimize (the request is ignored)
 - A config file
 
+## Tests
+
+```sh
+meson test -C build
+```
+
+This runs two suites:
+
+- `unit`: wobbly physics tests. These need no GPU.
+- `headless`: starts wompiz on the wlroots headless backend, opens
+  solid-colour test windows, drives expo, scale and the cube through the
+  control socket, and checks grim screenshots pixel by pixel. It needs a
+  GPU render node and `grim`, and is skipped without them.
+
+For memory and undefined-behaviour checks:
+
+```sh
+meson setup build-asan -Db_sanitize=address,undefined -Db_lundef=false
+meson test -C build-asan
+```
+
+## Control socket
+
+wompiz listens on `$XDG_RUNTIME_DIR/wompiz.$WAYLAND_DISPLAY.sock` and exports
+the path as `$WOMPIZ_SOCK`. It takes one command per line, and replies
+`ok …` or `error …`:
+
+```sh
+echo "expo toggle" | socat - UNIX-CONNECT:$WOMPIZ_SOCK
+```
+
+Commands: `expo on|off|toggle`, `scale on|off|toggle`, `workspace N`,
+`rotate left|right`, `zoom F`, `windows`, `idle` (replies once animations
+finish), `quit`.
+
 ## Layout
 
 - `src/main.c`: server setup, input, keybindings, xdg-shell, layer-shell
 - `src/render.c`: all GL drawing (windows, shadows, cube, expo, scale, zoom)
 - `src/wobbly.c`: the spring-mesh model behind wobbly windows
+- `src/ipc.c`: the control socket
+- `tests/`: unit tests, the headless pixel tests, and the solid-colour test
+  client

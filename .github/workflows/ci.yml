@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    # Arch ships wlroots 0.20; Ubuntu does not
+    container: archlinux:latest
+    strategy:
+      fail-fast: false
+      matrix:
+        variant:
+          - name: release
+            setup: ""
+          - name: sanitizers
+            setup: "-Db_sanitize=address,undefined -Db_lundef=false"
+    name: ${{ matrix.variant.name }}
+    steps:
+      - name: Install dependencies
+        run: |
+          pacman -Syu --noconfirm --needed \
+            base-devel meson ninja pkgconf git python \
+            wlroots0.20 wayland wayland-protocols libxkbcommon \
+            libxcb xcb-util-wm pixman mesa grim xorg-xwayland
+
+      - uses: actions/checkout@v4
+
+      - name: Configure
+        run: meson setup build ${{ matrix.variant.setup }}
+
+      - name: Build
+        run: ninja -C build
+
+      # GitHub's runners have no GPU render node, so the headless pixel test
+      # reports "skipped" there and only the unit tests really run. Run
+      # `meson test -C build` on a machine with a GPU for the full suite.
+      - name: Test
+        run: meson test -C build --print-errorlogs
+
+      - name: Upload test log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: testlog-${{ matrix.variant.name }}
+          path: build/meson-logs/testlog.txt

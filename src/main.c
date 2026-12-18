@@ -328,7 +328,7 @@ static bool overview_active(struct wz_server *s) {
 	return s->expo_target > 0 || s->scale_target > 0;
 }
 
-static void expo_toggle(struct wz_server *s) {
+void wz_expo_toggle(struct wz_server *s) {
 	s->scale_target = 0;
 	s->expo_target = s->expo_target > 0 ? 0 : 1;
 	s->expo_hover = s->ws;
@@ -338,7 +338,7 @@ static void expo_toggle(struct wz_server *s) {
 	server_damage(s);
 }
 
-static void scale_toggle(struct wz_server *s) {
+void wz_scale_toggle(struct wz_server *s) {
 	if (s->expo_target > 0) {
 		return;
 	}
@@ -455,7 +455,7 @@ static void cycle_windows(struct wz_server *s) {
 	}
 }
 
-static bool handle_keybinding(struct wz_server *s, xkb_keysym_t sym, uint32_t mods) {
+bool wz_keybinding(struct wz_server *s, xkb_keysym_t sym, uint32_t mods) {
 	bool logo = mods & WLR_MODIFIER_LOGO, shift = mods & WLR_MODIFIER_SHIFT;
 	bool ctrl = mods & WLR_MODIFIER_CTRL, alt = mods & WLR_MODIFIER_ALT;
 
@@ -520,11 +520,11 @@ static bool handle_keybinding(struct wz_server *s, xkb_keysym_t sym, uint32_t mo
 		}
 		return true;
 	case XKB_KEY_e:
-		expo_toggle(s);
+		wz_expo_toggle(s);
 		return true;
 	case XKB_KEY_Tab:
 	case XKB_KEY_w:
-		scale_toggle(s);
+		wz_scale_toggle(s);
 		return true;
 	case XKB_KEY_E:
 		if (shift) {
@@ -570,7 +570,7 @@ static void keyboard_handle_key(struct wl_listener *listener, void *data) {
 	bool handled = false;
 	if (event->state == WL_KEYBOARD_KEY_STATE_PRESSED) {
 		for (int i = 0; i < nsyms && !handled; i++) {
-			handled = handle_keybinding(s, syms[i], mods);
+			handled = wz_keybinding(s, syms[i], mods);
 		}
 	}
 	if (!handled) {
@@ -1022,6 +1022,7 @@ static void output_frame(struct wl_listener *listener, void *data) {
 	if (dt > 0.0005) {
 		s->animating = effects_tick(s, clampd(dt, 0, 0.05));
 		s->last_tick = now;
+		ipc_frame_tick(s);
 	}
 	/* needs_frame: wlroots wants a commit, e.g. for screencopy */
 	if (!o->dirty && !s->animating && !o->wlr_output->needs_frame) {
@@ -2040,38 +2041,38 @@ static int demo_tick(void *data) {
 		break;
 	case 2:
 		if (d->t > 3.5) {
-			handle_keybinding(s, XKB_KEY_Right, ca);
+			wz_keybinding(s, XKB_KEY_Right, ca);
 			d->step++;
 		}
 		break;
 	case 3:
 		if (d->t > 5.5) {
-			handle_keybinding(s, XKB_KEY_Left, ca);
+			wz_keybinding(s, XKB_KEY_Left, ca);
 			d->step++;
 		}
 		break;
 	case 4:
 		if (d->t > 7.5) {
-			expo_toggle(s);
+			wz_expo_toggle(s);
 			d->step++;
 		}
 		break;
 	case 5:
 		if (d->t > 9.5) {
-			expo_toggle(s);
+			wz_expo_toggle(s);
 			d->step++;
 		}
 		break;
 	case 6:
 		if (d->t > 10.5) {
-			scale_toggle(s);
+			wz_scale_toggle(s);
 			d->step++;
 		}
 		break;
 	case 7:
 		if (d->t > 12.5) {
 			if (s->scale_target > 0) {
-				scale_toggle(s);
+				wz_scale_toggle(s);
 			}
 			d->step++;
 		}
@@ -2261,6 +2262,7 @@ int main(int argc, char *argv[]) {
 		return 1;
 	}
 	setenv("WAYLAND_DISPLAY", socket, true);
+	ipc_init(&s, socket);
 	setenv("XDG_CURRENT_DESKTOP", "wompiz", true);
 	clock_gettime(CLOCK_MONOTONIC, &s.last_tick);
 	wlr_cursor_set_xcursor(s.cursor, s.cursor_mgr, "default");
@@ -2278,7 +2280,21 @@ int main(int argc, char *argv[]) {
 		wl_list_remove(&s.new_xwayland_surface.link);
 		wlr_xwayland_destroy(s.xwayland);
 	}
+	ipc_finish();
 	wl_display_destroy_clients(s.display);
+
+	/* wlroots asserts that nothing still listens to an object it destroys */
+	struct wl_listener *listeners[] = {
+		&s.cursor_motion, &s.cursor_motion_absolute, &s.cursor_button,
+		&s.cursor_axis, &s.cursor_frame, &s.new_input, &s.new_output,
+		&s.request_cursor, &s.request_set_selection,
+		&s.request_set_primary_selection, &s.request_cursor_shape,
+		&s.request_activate, &s.new_xdg_toplevel, &s.new_xdg_popup,
+		&s.new_layer_surface, &s.new_surface,
+	};
+	for (size_t i = 0; i < sizeof(listeners) / sizeof(listeners[0]); i++) {
+		wl_list_remove(&listeners[i]->link);
+	}
 	wlr_xcursor_manager_destroy(s.cursor_mgr);
 	wlr_cursor_destroy(s.cursor);
 	wlr_allocator_destroy(s.allocator);

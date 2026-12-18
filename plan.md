@@ -34,27 +34,40 @@ AddressSanitizer, plus a short nested run in KDE.
 - **No server-side decorations.** Clients that don't draw their own (many
   Qt apps, some games) get no title bar.
 - **X11 menus and tooltips have never been exercised with real clicks.**
-- **The project isn't in git** and has no automated tests.
+- ~~The project isn't in git and has no automated tests.~~ Fixed in Phase 0.
 
 ---
 
-## Phase 0: foundations (do first, small)
+## Phase 0: foundations ✅ (done Dec 2026)
 
-- [ ] `git init`, a `.gitignore` (`build*/`), first commit.
-- [ ] Add a `LICENSE` (MIT, matching the vendored layer-shell XML).
-- [ ] Turn the headless test loop into `tests/run-headless.sh`. It starts
-      wompiz with `-D` on the headless backend, launches clients, takes
-      grim screenshots, and fails on sanitizer errors.
-- [ ] Add a meson `asan` option and a `meson test` target that runs it.
-- [ ] Add CI (GitHub Actions or similar) that builds and runs the headless
-      test on a software renderer: llvmpipe via
-      `WLR_RENDER_DRM_DEVICE=/dev/dri/renderD*`, or a vkms/llvmpipe fallback.
-- [ ] Add pixel-check golden tests for a few fixed scenes: the wallpaper
-      has no pure-black pixels, a window appears at its expected rectangle,
-      and expo shows 4 cells. These catch regressions like the
-      dither-hash bug.
+- [x] `git init`, a `.gitignore` (`build*/`), first commit.
+- [x] Add a `LICENSE` (MIT, matching the vendored layer-shell XML).
+- [x] Headless end-to-end test (`tests/headless_test.py`). Instead of
+      timing a demo, it drives wompiz through a new control socket
+      (`src/ipc.c`): `expo`, `scale`, `workspace`, `rotate`, `zoom`,
+      `windows`, `idle`, `quit`. It uses a deterministic solid-colour
+      client (`tests/solid-client.c`), takes grim screenshots, and fails on
+      sanitizer or shader errors in the log.
+- [x] `meson test` runs it, plus a unit test for the wobbly physics. For
+      sanitizers, use meson's built-in option instead of a custom one:
+      `meson setup build-asan -Db_sanitize=address,undefined -Db_lundef=false`.
+- [x] Pixel checks: the wallpaper has no pure-black pixels (it catches the
+      old dither-hash bug when that bug is put back), a window appears at
+      its exact centred rectangle, expo shrinks it into cell 0 with 4
+      distinct cells, scale and expo restore it exactly, the cube hides it
+      on another workspace, and a closed window disappears.
+- [x] CI workflow (`.github/workflows/ci.yml`): Arch container, release
+      and sanitizer builds, `meson test`.
+- [x] Found and fixed along the way: wompiz aborted on exit because wlroots
+      0.20 asserts that no listeners remain on destroyed objects.
+- [ ] **Still open:** GitHub runners have no GPU, so the headless test
+      reports "skipped" in CI and only the unit tests run there. Options:
+      a self-hosted runner with a GPU, or get wlroots' GLES2 renderer
+      running on llvmpipe via vkms or a software EGL device. The workflow
+      hasn't run on GitHub yet because the repo has no remote.
 
-**Done when:** `meson test -C build` passes locally and in CI.
+**Done when:** `meson test -C build` passes locally (✅, on the RX 9070 XT)
+and in CI (pending a remote; GPU tests skip there).
 
 ## Phase 1: daily-driver basics
 

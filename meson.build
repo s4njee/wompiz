@@ -35,10 +35,14 @@ foreach p : protocols
     command: [scanner, 'server-header', '@INPUT@', '@OUTPUT@'])
 endforeach
 
-executable('wompiz',
-  ['src/main.c', 'src/render.c', 'src/wobbly.c'] + proto_src,
+wompiz = executable('wompiz',
+  ['src/main.c', 'src/render.c', 'src/wobbly.c', 'src/ipc.c'] + proto_src,
   dependencies: [wlroots, wayland_server, xkbcommon, glesv2, pixman, xcb, xcb_icccm, math],
   install: true)
 
 install_data('wompiz.desktop',
   install_dir: get_option('datadir') / 'wayland-sessions')
+
+if get_option('tests')
+  subdir('tests')
+endif

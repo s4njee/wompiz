@@ -1,0 +1,2 @@
+option('tests', type: 'boolean', value: true,
+  description: 'Build the test client and register tests with meson test')
