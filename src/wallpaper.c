@@ -15,11 +15,11 @@
 
 #define MAX_SIZE 8192 /* bigger images are scaled down first */
 
-static struct wlr_texture *load_image(struct wz_server *s, const char *path) {
+struct wlr_texture *wallpaper_load_image(struct wz_server *s, const char *path) {
 	GError *err = NULL;
 	GdkPixbuf *pb = gdk_pixbuf_new_from_file(path, &err);
 	if (!pb) {
-		wlr_log(WLR_ERROR, "wallpaper %s: %s", path, err ? err->message : "?");
+		wlr_log(WLR_ERROR, "image %s: %s", path, err ? err->message : "?");
 		g_clear_error(&err);
 		return NULL;
 	}
@@ -54,7 +54,7 @@ static struct wlr_texture *load_image(struct wz_server *s, const char *path) {
 		alpha ? DRM_FORMAT_ARGB8888 : DRM_FORMAT_XRGB8888, w * 4, w, h, px);
 	free(px);
 	if (tex) {
-		wlr_log(WLR_INFO, "wallpaper %s: %dx%d", path, w, h);
+		wlr_log(WLR_INFO, "image %s: %dx%d", path, w, h);
 	}
 	return tex;
 }
@@ -85,7 +85,7 @@ void wallpaper_load(struct wz_server *s) {
 				break;
 			}
 		}
-		s->wall_owned[i] = same >= 0 ? NULL : load_image(s, img[i]);
+		s->wall_owned[i] = same >= 0 ? NULL : wallpaper_load_image(s, img[i]);
 		struct wlr_texture *t = same >= 0 ? s->wall_owned[same] : s->wall_owned[i];
 		if (i == 0) {
 			for (int ws = 0; ws < MAX_WS; ws++) {

@@ -41,15 +41,47 @@ bool approach(double *v, double target, double rate, double dt, double eps);
 struct gl_prog {
 	const char *fs;
 	const char *const *uniforms;
+	const char *vs; /* NULL: the shared vertex shader */
 	int state; /* 0 not tried, 1 ok, -1 failed */
 	GLuint id;
-	GLint pos, uv, mvp, tex, alpha, dim;
+	GLint pos, uv, mvp, tex, alpha, dim, cm, co;
 	GLint u[GL_PROG_MAX_UNIFORMS];
 };
 #define GL_PROG(fs_src, ...) \
 	{ .fs = (fs_src), .uniforms = (const char *const[]){ __VA_ARGS__, NULL } }
-/* Binds p (linking it first if needed) and sets u_mvp. */
+#define GL_PROG_VS(vs_src, fs_src, ...) \
+	{ .vs = (vs_src), .fs = (fs_src), \
+	  .uniforms = (const char *const[]){ __VA_ARGS__, NULL } }
+/* Binds p (linking it first if needed) and sets u_mvp (and the colour
+ * matrix, if p has one). */
 bool gl_use(struct gl_prog *p, const mat4 mvp);
+
+/* One shader for every kind of window texture: `body` is GLSL with main();
+ * it reads the texture with tex(uv) (opaque formats come back with alpha
+ * 1) and has v_uv. */
+struct gl_tex_progs {
+	struct gl_prog rgba, rgbx, ext;
+};
+#define GL_TEX_HEAD_ "precision mediump float;\nvarying vec2 v_uv;\n"
+#define GL_TEX_PROGS(body, ...) { \
+	.rgba = GL_PROG(GL_TEX_HEAD_ "uniform sampler2D u_tex;\n" \
+		"vec4 tex(vec2 uv) { return texture2D(u_tex, uv); }\n" body, __VA_ARGS__), \
+	.rgbx = GL_PROG(GL_TEX_HEAD_ "uniform sampler2D u_tex;\n" \
+		"vec4 tex(vec2 uv) { return vec4(texture2D(u_tex, uv).rgb, 1.0); }\n" body, \
+		__VA_ARGS__), \
+	.ext = GL_PROG("#extension GL_OES_EGL_image_external : require\n" GL_TEX_HEAD_ \
+		"uniform samplerExternalOES u_tex;\n" \
+		"vec4 tex(vec2 uv) { return texture2D(u_tex, uv); }\n" body, __VA_ARGS__) }
+/* Binds tex to unit 0 and the matching program of pp; NULL if it can't. */
+struct gl_prog *gl_bind_tex_progs(struct gl_tex_progs *pp, struct wlr_texture *tex,
+	const mat4 mvp);
+struct gl_prog *gl_bind_gl_tex_progs(struct gl_tex_progs *pp, GLuint tex,
+	const mat4 mvp);
+
+/* A colour matrix for everything drawn with the standard texture programs
+ * (windows, faces) until it is reset with NULL: rgb' = M rgb + o * alpha,
+ * m: 9 numbers, column major, then o: 3 (12 in all). */
+void gl_set_color_matrix(const float *m);
 
 /* Where window-local point (lx, ly) of a w x h window is drawn. Rigid:
  * at (x + lx, y + ly). With eval: eval(data, lx / w, ly / h), and the
@@ -67,6 +99,14 @@ bool deform_invert(const struct wz_deform *d, double x, double y, double *lx,
 
 void gl_draw_quad3(struct gl_prog *p, const float c[4][3], float u0, float v0,
 	float u1, float v1); /* corners tl, tr, bl, br */
+/* n vertices of triangles, 5 floats each: x y z u v */
+void gl_draw_tris(struct gl_prog *p, int n, const float *v);
+/* NDC -1..1 with uv 0..1 (p bound with an identity mvp) */
+void gl_draw_fullscreen(struct gl_prog *p);
+/* A textured grid: (nx+1) x (ny+1) points, xyz each, row by row; uv over
+ * 0..u1, 0..v1. Columns from col0 to col1 (exclusive) only. */
+void gl_draw_grid(struct gl_prog *p, int nx, int ny, const float *xyz, float u1,
+	float v1, int col0, int col1);
 void gl_draw_rect(struct gl_prog *p, double x, double y, double w, double h,
 	float u0, float v0, float u1, float v1);
 /* The window-local rect (lx, ly, w, h) through d, uv from (u0, v0) to (u1, v1). */
@@ -78,6 +118,9 @@ void gl_draw_texture(struct wlr_texture *tex, const mat4 mvp, const struct wz_de
 /* A GL texture (cube/expo faces) on a quad, using uv 0..u1, 0..v1. */
 void gl_draw_gl_texture(GLuint tex, const mat4 mvp, const float c[4][3], float u1,
 	float v1, float alpha, float dim);
+/* Binds a GL texture (premultiplied RGBA) for gl_draw_tris/grid; the
+ * program, or NULL. */
+struct gl_prog *gl_bind_gl_texture(GLuint tex, const mat4 mvp, float alpha, float dim);
 void gl_draw_color_rect(const mat4 mvp, double x, double y, double w, double h,
 	float r, float g, float b, float a);
 /* A frame of thickness t around (outside) the rect. */

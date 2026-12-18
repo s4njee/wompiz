@@ -25,19 +25,33 @@
 # own below; wompiz-settings and `wompizctl effects` list them all.
 # WOMPIZ_<EFFECT>_<OPTION> overrides an option (WOMPIZ_WOBBLY_SPRING=200).
 # shadows = yes          ; Window shadows
+# blur = no              ; Blur
 # wobbly = yes           ; Wobbly windows
 # dim_inactive = no      ; Dim inactive windows
+# magic_lamp = no        ; Magic lamp
+# burn = no              ; Burn
 # open_close = yes       ; Open and close animations
 # zoom = yes             ; Screen zoom
 # scale = yes            ; Scale
+# switcher = no          ; Shift switcher
 # expo = yes             ; Expo
+# wall = no              ; Desktop wall
 # cube = yes             ; Desktop cube
+# water = no             ; Water
+# color_filter = no      ; Colour filter
+# annotate = no          ; Annotate
 # hud = yes              ; Performance HUD
 
 [shadows]
 # radius = 28                  ; how far the shadow spreads, in pixels (0 to 128)
 # offset = 16                  ; how far below the window it falls (-64 to 64)
 # opacity = 0.55               ; opacity (0 to 1)
+
+[blur]
+# passes = 3                   ; blur passes: each one doubles the radius (1 to 6)
+# offset = 2.5                 ; sample distance in each pass (0.5 to 10)
+# all_windows = no             ; blur behind windows even when they look opaque (no transparency of their own)
+# panels = yes                 ; blur behind translucent panels and docks
 
 [wobbly]
 # spring = 380                 ; how hard the window pulls itself together (10 to 5000)
@@ -47,6 +61,15 @@
 
 [dim_inactive]
 # brightness = 0.75            ; how bright inactive windows are; 1 is not dimmed (0.2 to 1)
+
+[magic_lamp]
+# time = 0.45                  ; seconds the animation takes (0.05 to 3)
+# restore = yes                ; windows also pour back out of the lamp when restored
+
+[burn]
+# time = 0.9                   ; seconds a window takes to burn (0.1 to 5)
+# sparks = 220                 ; how many flames and sparks rise, per second and 100 pixels of window width (0 to 1000)
+# color = #ff6a10              ; flame colour
 
 [open_close]
 # open_time = 0.22             ; seconds a window takes to appear (0.01 to 3)
@@ -59,14 +82,47 @@
 [scale]
 # spacing = 60                 ; pixels between the windows (0 to 400)
 # dim = 0.7                    ; how bright the windows not under the pointer are (0 to 1)
+# titles = yes                 ; show each window's title under it
+# filter = yes                 ; typing shows only the windows whose title has the text
+
+[switcher]
+# mode = cover                 ; cover flow, or a stack that flips away
+# all_workspaces = no          ; show windows from every workspace, not only this one
+# dim = 0.6                    ; how dark the desktop gets behind the windows (0 to 1)
 
 [expo]
 # spacing = 0.06               ; gap between workspaces, as a share of the screen width (0 to 0.5)
+
+[wall]
+# zoom = 0.12                  ; how much smaller the workspaces get while the wall slides (0 to 0.6)
+# spacing = 0.04               ; gap between workspaces, as a share of the screen width (0 to 0.5)
 
 [cube]
 # reflection = yes             ; mirror the cube on the floor while it turns
 # reflection_opacity = 0.22    ; reflection opacity (0 to 1)
 # zoom = 1.63                  ; how far the camera backs off while turning (0 to 5)
+# shape = cube                 ; while it turns, the cube can round into a cylinder or a sphere
+# inside = no                  ; turn the cube around you instead of in front of you
+# an image on the top and bottom of the cube (empty: the aurora)
+# cap_image =
+# windows_3d = no              ; lift windows off the faces while the cube turns, higher the nearer the top of the stack
+# lift = 40                    ; pixels between stacked windows (3D windows) (0 to 300)
+# auto_rotate = 0              ; seconds without input before the cube starts turning on its own (0: never) (0 to 3600)
+# auto_rotate_speed = 15       ; degrees per second (1 to 180)
+
+[water]
+# click = yes                  ; every click drops a ripple
+# rain = no                    ; raindrops fall on the screen
+# rain_rate = 4                ; drops per second on each screen (0.1 to 60)
+# strength = 1                 ; how much the ripples bend the screen (0.1 to 4)
+
+[color_filter]
+# filter = negative            ; negative, grayscale, sepia, or a correction for protanopia, deuteranopia or tritanopia (red, green or blue blindness)
+# screen = no                  ; filter the whole screen, not only the windows it is turned on for
+
+[annotate]
+# color = #ff3040              ; colour
+# width = 4                    ; line width in pixels (1 to 40)
 
 # One section per monitor, by connector name (see `wompiz` log or
 # `wlr-randr`). [output *] applies to every output without its own section.

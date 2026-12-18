@@ -278,6 +278,23 @@ bool effects_any_active(struct wz_server *s) {
 	return false;
 }
 
+void effects_modifiers(struct wz_server *s, uint32_t mods) {
+	EACH_ON(s, fx) {
+		if (fx->modifiers) {
+			fx->modifiers(s, mods);
+		}
+	}
+}
+
+struct wz_effect *effects_ws_animator(struct wz_server *s) {
+	EACH_ON(s, fx) {
+		if (fx->switches_workspaces) {
+			return fx;
+		}
+	}
+	return NULL;
+}
+
 void effects_window_event(struct wz_server *s, struct wz_view *v,
 		enum wz_window_event_type type, double x, double y) {
 	struct wz_window_event e = { .type = type, .x = x, .y = y };
@@ -385,6 +402,7 @@ bool effects_action(struct wz_server *s, const char *name, const char *arg) {
 }
 
 struct wz_effect *effects_output_painter(struct wz_output *o, float key[4]) {
+	o->face_flags = 0;
 	EACH_ON(o->server, fx) {
 		if (fx->faces && fx->paint_output && fx->faces(o, key)) {
 			return fx;

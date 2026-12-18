@@ -241,7 +241,7 @@ static void cancel(struct wz_server *s) {
 }
 
 static void window_event(struct wz_server *s, struct wz_view *v,
-		const struct wz_window_event *e) {
+		struct wz_window_event *e) {
 	if ((e->type == WZ_WIN_UNMAP || e->type == WZ_WIN_DESTROY ||
 			e->type == WZ_WIN_MINIMIZE) && ex.grabbed == v) {
 		ex.grabbed = NULL;

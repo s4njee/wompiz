@@ -9,8 +9,24 @@ itself with OpenGL ES so it can do the classic Compiz effects:
   with a reflection.
   Spin it with the keyboard, or grab it with the mouse and throw it around.
 - **Expo**: zoom out to see every workspace, then drag windows between them.
-- **Scale**: spread out every window on the workspace and pick one.
+- **Scale**: spread out every window on the workspace and pick one, with
+  their titles; type to filter them.
 - **Zoom**: magnify the screen around the pointer.
+- Off by default, each one a switch in the settings (`[effects]` in the
+  config):
+  - **Magic lamp** minimize into the taskbar button, and **burn** away
+    closed windows in flames and sparks.
+  - **Desktop wall**: workspaces slide side by side instead of the cube.
+  - Cube extras: it can **bend into a cylinder or a sphere** while it turns,
+    turn **around you from the inside**, show an **image on its caps**,
+    **lift windows off the faces** by their stacking order (3D windows), and
+    **turn by itself** when you leave the computer alone.
+  - **Shift switcher**: Alt+Tab as a 3D cover flow or a flip stack.
+  - **Blur** behind translucent windows and panels (dual Kawase).
+  - **Water**: ripples where you click, and rain.
+  - **Colour filter**: negative, greyscale, sepia or a colour-blindness
+    correction, for the whole screen or single windows.
+  - **Annotate**: draw on the screen.
 - **Title bars** drawn by wompiz, so they wobble and spin with the window.
 - Open/close animations, soft drop shadows, dimming of inactive windows,
   per-window opacity, and a procedural aurora wallpaper with its own colour
@@ -77,8 +93,8 @@ of the config changes them (see [config.example](config.example)).
 | Super+1..8 | go to workspace (Super+Shift+1..8 sends the window there) |
 | Super+Left/Right, Ctrl+Alt+Left/Right | previous/next workspace (add Shift to take the window) |
 | Super+E | expo; click a workspace or drag windows between them |
-| Super+Tab or Super+W | scale; click a window to pick it |
-| Alt+Tab | cycle windows |
+| Super+Tab or Super+W | scale; click a window to pick it, or type part of its title and press Return |
+| Alt+Tab | cycle windows (the shift switcher if it is on: Tab and Shift+Tab or the arrows move, letting go of Alt picks, Esc cancels) |
 | Super+scroll | zoom the screen |
 | Super+Shift+scroll | window opacity |
 | Esc | leave expo/scale |
@@ -87,6 +103,7 @@ of the config changes them (see [config.example](config.example)).
 | 4-finger swipe up / down | expo / scale (or close them) |
 | Super+Shift+R | reload the config |
 | Super+Shift+P | frame-time overlay (what each frame costs) |
+| Super+Alt+drag / Super+Alt+right click | draw on the screen / wipe it (annotate) |
 | Super+Shift+E or Ctrl+Alt+Backspace | quit |
 
 Title bars: drag to move, double-click to maximize, drag an edge or corner
@@ -162,7 +179,9 @@ a fraction of a percent of the screen. While an effect is moving, whole
 frames are drawn. A fullscreen game or video whose buffer fits the monitor
 is handed to the display as it is (direct scan-out), with nothing composited.
 The cube and expo draw their faces at half size while they move and sharp
-once they stop.
+once they stop. Blur, water and the whole-screen colour filter go over the
+finished frame, so while they are at work every frame is drawn whole and
+none is scanned out directly.
 
 Super+Shift+P shows what frames cost: CPU and GPU time, how much of the
 screen was redrawn, and how (full, partial, scan-out, cube, expo).
@@ -251,7 +270,10 @@ The plain-text commands are `expo|scale|hud on|off|toggle`, `zoom F`,
 `subscribe [TYPE…]`, `workspace N`, `rotate left|right`, `windows`, `state`,
 `outputs`, `move X Y TITLE`, `minimize TITLE`, `activate TITLE`,
 `warp X Y`, `fullscreen TITLE`, `reload`, `stats`, `idle` (replies once
-animations finish) and `quit`; they reply `ok …` or `error …`. The tests
+animations finish) and `quit`; they reply `ok …` or `error …`. Effects add
+their own: `switcher next|prev|pick|cancel`, `water [X Y]`,
+`rain on|off|toggle`, `filter-window|filter-screen [on|off|toggle]` and
+`annotate clear|X Y X Y …`. The tests
 also use `output-add W H`, `output-remove NAME`, `cube ANGLE|release` and
 `damage` (redraw everything). Changes made over the socket are not saved:
 `wompiz-settings` saves them to the config file. `src/ipc.c` documents the
@@ -318,13 +340,18 @@ moved or bent it. [`src/gl.h`](src/gl.h) has the drawing helpers and a
 - `src/wallpaper.c`: image wallpapers (gdk-pixbuf)
 - `src/render.c`: draws each frame: windows with their paint state, layers,
   partial redraws, direct scan-out, frame timing
-- `src/gl.c`: GL helpers: matrices, shader programs, quads, meshes
+- `src/gl.c`: GL helpers: matrices, shader programs, quads, meshes, the
+  colour matrix
+- `src/snapshot.c`: a closing window's last frame, for effects that
+  animate it away
+- `src/text.c`: text labels (Pango) for effects
 - `src/effect.c`: the effect registry: hooks, options, config and JSON
-- `src/effects/`: one file per effect (shadows, wobbly, dim_inactive,
-  open_close, zoom, scale, expo, cube, hud)
+- `src/effects/`: one file per effect (shadows, blur, wobbly,
+  dim_inactive, magic_lamp, burn, open_close, zoom, scale, switcher, expo,
+  wall, cube, water, color_filter, annotate, hud)
 - `src/wobbly.c`: the spring-mesh model behind wobbly windows
 - `src/ipc.c`: the control socket
 - `tools/wompizctl.c`: command-line client for the control socket
 - `tools/wompiz-settings`: the settings app (Python, GTK 4, libadwaita)
 - `tests/`: unit tests, the headless pixel tests, and the solid-colour test
-  client
+  client (`AARRGGBB` makes a translucent one)

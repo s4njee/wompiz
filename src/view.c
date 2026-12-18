@@ -7,6 +7,17 @@
 #include <stdlib.h>
 #include "wompiz.h"
 
+/* never NULL */
+const char *view_title(struct wz_view *v) {
+	const char *t = v->xdg ? v->xdg->title : v->xw->title;
+	return t ? t : "";
+}
+
+const char *view_app_id(struct wz_view *v) {
+	const char *t = v->xdg ? v->xdg->app_id : v->xw->class;
+	return t ? t : "";
+}
+
 struct wz_output *output_at(struct wz_server *s, double lx, double ly) {
 	struct wlr_output *wo = wlr_output_layout_output_at(s->output_layout, lx, ly);
 	if (!wo) {

@@ -215,29 +215,61 @@ Not verified on real hardware yet: scan-out through the DRM backend (the
 kernel must accept the client's buffer format and modifier) and adaptive
 sync on a VRR monitor; both fall back safely when refused.
 
-## Phase 4: more Compiz effects
+## Phase 4: more Compiz effects ✅
 
-Each effect should become a self-contained module (see Phase 5) that can
-be turned on and off.
+Each effect is one file in `src/effects/`, off by default.
 
-- [ ] **Magic lamp minimize** into the taskbar or the bottom of the screen
-      (mesh deformation, reusing the wobbly grid code).
-- [ ] **Burn / fire close effect** (particle system).
-- [ ] **Desktop wall** slide as an alternative to the cube for workspace
-      switching.
-- [ ] **Cube extras:** cap images, deformation into a cylinder or sphere,
-      inside-cube view, and auto-rotate on idle.
-- [ ] **Rain / water ripples** on click (fragment shader height field).
-- [ ] **Blur behind translucent windows and panels** (dual Kawase).
-- [ ] **Shift switcher / cover flow** for Alt+Tab.
-- [ ] **Window previews in scale** with type-to-filter by title.
-- [ ] **Annotate:** draw on the screen.
-- [ ] **Negative / colour filter** per window or screen (accessibility).
-- [ ] **Head-tracking-free "3D windows"** that lift windows off the cube
-      faces by stacking order.
+- [x] **Magic lamp minimize** (`magic_lamp.c`) into the window's taskbar
+      button (from `wlr-foreign-toplevel` `set_rectangle`), or the bottom of
+      the screen, and back out on restore. The last frame is kept as a
+      snapshot (`snapshot.c`, shared with open_close) and bent on a grid.
+- [x] **Burn** (`burn.c`): a noise edge eats the closed window from the
+      bottom, with a charred rim, and flames and sparks rise from it (CPU
+      particles, additive). Effects now *claim* window events, so open_close
+      leaves alone the ones the lamp or burn animate.
+- [x] **Desktop wall** (`wall.c`): workspaces slide with a little zoom out.
+      Whichever effect that switches workspaces comes first is used.
+- [x] **Cube extras:** an image on the caps, bending into a cylinder or a
+      sphere while it turns, the inside view, auto-rotate after N seconds
+      without input (any input stops it and it goes back the short way).
+- [x] **Water** (`water.c`): a height field per output, refracting the
+      finished frame; ripples on click, rain.
+- [x] **Blur** (`blur.c`) behind translucent windows and panels, dual
+      Kawase, drawn through the window's mesh so it wobbles with it. A
+      window counts as translucent if its buffer has alpha outside its
+      opaque region, or its opacity is below 1.
+- [x] **Shift switcher** (`switcher.c`): cover flow or flip stack, the
+      picked window's title under it. A new `modifiers` hook lets it pick
+      when Alt is let go.
+- [x] **Scale** shows titles under the windows and filters them as you type
+      (title or app id, case ignored). Labels come from a shared Pango
+      helper (`text.c`).
+- [x] **Annotate** (`annotate.c`): Super+Alt+drag draws over everything,
+      Super+Alt+right click wipes it.
+- [x] **Colour filter** (`color_filter.c`): negative, greyscale, sepia and
+      daltonize for protanopia, deuteranopia and tritanopia (Machado 2009
+      matrices), per window through a colour matrix in the window shaders,
+      or for the screen as a pass over the frame.
+- [x] **3D windows** (cube option `windows_3d`): windows stand off the faces
+      by `lift` pixels per stacking level while the cube turns.
+
+New core pieces: a post-process chain (`post`/`paint_post` hooks: the
+frame is drawn into a texture, each pass draws into the next, the last one
+into the output), `paint_layer_under`, and the colour matrix in
+`wz_window_paint`.
 
 **Done when:** each effect can be switched on and off from the config
-without touching the others.
+without touching the others ✅. `test_more_effects` turns each one on, sees
+it work (pixels, frames drawn, focus), and turns them off again. With the
+new effects off and scale's titles off, the desktop, expo, scale and zoom
+draw exactly the same pixels as the Phase 5 build; the cube differs by at
+most 1 in a colour channel, from rounding on its new mesh.
+
+Costs and limits: blur, water and the whole-screen filter force whole
+frames and no direct scan-out while they are at work. Not verified yet:
+any of this on a real monitor, rather than the headless output (the lamp's
+taskbar rectangle with a real panel, blur behind a real translucent
+panel, rain over a game), and the cost of blur and water on a weak iGPU.
 
 ## Phase 5: architecture for plugins and a settings app ✅
 

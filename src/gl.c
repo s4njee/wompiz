@@ -164,9 +164,12 @@ static const char *vs_src =
 	"uniform " sampler " u_tex;\n" \
 	"uniform float u_alpha;\n" \
 	"uniform float u_dim;\n" \
+	"uniform mat3 u_cm;\n" \
+	"uniform vec3 u_co;\n" \
 	"void main() {\n" \
 	"  vec4 c = texture2D(u_tex, v_uv);\n" \
 	fixalpha \
+	"  c.rgb = clamp(u_cm * c.rgb + u_co * c.a, 0.0, c.a);\n" \
 	"  gl_FragColor = vec4(c.rgb * u_dim, c.a) * u_alpha;\n" \
 	"}\n"
 
@@ -180,6 +183,8 @@ static struct gl_prog prog_color = GL_PROG(
 	"void main() {\n"
 	"  gl_FragColor = u_color;\n"
 	"}\n", "u_color");
+
+static float color_matrix[12] = { 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0 };
 
 static GLuint compile(GLenum type, const char *src) {
 	GLuint s = glCreateShader(type);
@@ -198,7 +203,7 @@ static GLuint compile(GLenum type, const char *src) {
 }
 
 static bool link_prog(struct gl_prog *p) {
-	GLuint v = compile(GL_VERTEX_SHADER, vs_src);
+	GLuint v = compile(GL_VERTEX_SHADER, p->vs ? p->vs : vs_src);
 	GLuint f = compile(GL_FRAGMENT_SHADER, p->fs);
 	if (!v || !f) {
 		return false;
@@ -221,6 +226,8 @@ static bool link_prog(struct gl_prog *p) {
 	p->tex = glGetUniformLocation(p->id, "u_tex");
 	p->alpha = glGetUniformLocation(p->id, "u_alpha");
 	p->dim = glGetUniformLocation(p->id, "u_dim");
+	p->cm = glGetUniformLocation(p->id, "u_cm");
+	p->co = glGetUniformLocation(p->id, "u_co");
 	for (int i = 0; p->uniforms && p->uniforms[i] && i < GL_PROG_MAX_UNIFORMS; i++) {
 		p->u[i] = glGetUniformLocation(p->id, p->uniforms[i]);
 	}
@@ -236,7 +243,16 @@ bool gl_use(struct gl_prog *p, const mat4 mvp) {
 	}
 	glUseProgram(p->id);
 	glUniformMatrix4fv(p->mvp, 1, GL_FALSE, mvp);
+	if (p->cm >= 0) {
+		glUniformMatrix3fv(p->cm, 1, GL_FALSE, color_matrix);
+		glUniform3fv(p->co, 1, color_matrix + 9);
+	}
 	return true;
+}
+
+void gl_set_color_matrix(const float *m) {
+	static const float id[12] = { 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0 };
+	memcpy(color_matrix, m ? m : id, sizeof(color_matrix));
 }
 
 /* ------------------------------------------------------------- output */
@@ -309,6 +325,50 @@ void gl_draw_quad3(struct gl_prog *p, const float c[4][3], float u0, float v0,
 		v[4] = uv[order[i]][1];
 	}
 	draw_verts(p, 6);
+}
+
+void gl_draw_tris(struct gl_prog *p, int n, const float *v) {
+	glVertexAttribPointer(p->pos, 3, GL_FLOAT, GL_FALSE, 5 * sizeof(float), v);
+	glEnableVertexAttribArray(p->pos);
+	if (p->uv >= 0) {
+		glVertexAttribPointer(p->uv, 2, GL_FLOAT, GL_FALSE, 5 * sizeof(float), v + 3);
+		glEnableVertexAttribArray(p->uv);
+	}
+	glDrawArrays(GL_TRIANGLES, 0, n);
+	glDisableVertexAttribArray(p->pos);
+	if (p->uv >= 0) {
+		glDisableVertexAttribArray(p->uv);
+	}
+}
+
+void gl_draw_fullscreen(struct gl_prog *p) {
+	const float c[4][3] = { { -1, -1, 0 }, { 1, -1, 0 }, { -1, 1, 0 }, { 1, 1, 0 } };
+	gl_draw_quad3(p, c, 0, 0, 1, 1);
+}
+
+void gl_draw_grid(struct gl_prog *p, int nx, int ny, const float *xyz, float u1,
+		float v1, int col0, int col1) {
+	int k = 0;
+	for (int j = 0; j < ny; j++) {
+		for (int i = col0; i < col1; i++) {
+			const int ci[6] = { i, i + 1, i, i, i + 1, i + 1 };
+			const int cj[6] = { j, j, j + 1, j + 1, j, j + 1 };
+			if (k + 6 > MAX_SUB * MAX_SUB * 6) { /* whole triangles only */
+				draw_verts(p, k);
+				k = 0;
+			}
+			for (int t = 0; t < 6; t++) {
+				const float *q = xyz + 3 * (cj[t] * (nx + 1) + ci[t]);
+				float *v = vbuf + k++ * 5;
+				v[0] = q[0];
+				v[1] = q[1];
+				v[2] = q[2];
+				v[3] = u1 * ci[t] / nx;
+				v[4] = v1 * cj[t] / ny;
+			}
+		}
+	}
+	draw_verts(p, k);
 }
 
 void gl_draw_rect(struct gl_prog *p, double x, double y, double w, double h,
@@ -429,6 +489,55 @@ void gl_draw_gl_texture(GLuint tex, const mat4 mvp, const float c[4][3], float u
 	glUniform1f(prog_rgba.alpha, alpha);
 	glUniform1f(prog_rgba.dim, dim);
 	gl_draw_quad3(&prog_rgba, c, 0, 0, u1, v1);
+}
+
+struct gl_prog *gl_bind_gl_texture(GLuint tex, const mat4 mvp, float alpha, float dim) {
+	glActiveTexture(GL_TEXTURE0);
+	glBindTexture(GL_TEXTURE_2D, tex);
+	if (!gl_use(&prog_rgba, mvp)) {
+		return NULL;
+	}
+	glUniform1i(prog_rgba.tex, 0);
+	glUniform1f(prog_rgba.alpha, alpha);
+	glUniform1f(prog_rgba.dim, dim);
+	return &prog_rgba;
+}
+
+struct gl_prog *gl_bind_tex_progs(struct gl_tex_progs *pp, struct wlr_texture *tex,
+		const mat4 mvp) {
+	struct wlr_gles2_texture_attribs a;
+	wlr_gles2_texture_get_attribs(tex, &a);
+	struct gl_prog *p;
+	if (a.target == GL_TEXTURE_EXTERNAL_OES) {
+		if (!have_ext) {
+			return NULL;
+		}
+		p = &pp->ext;
+	} else {
+		p = a.has_alpha ? &pp->rgba : &pp->rgbx;
+	}
+	glActiveTexture(GL_TEXTURE0);
+	glBindTexture(a.target, a.tex);
+	glTexParameteri(a.target, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+	glTexParameteri(a.target, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+	glTexParameteri(a.target, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+	glTexParameteri(a.target, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+	if (!gl_use(p, mvp)) {
+		return NULL;
+	}
+	glUniform1i(p->tex, 0);
+	return p;
+}
+
+struct gl_prog *gl_bind_gl_tex_progs(struct gl_tex_progs *pp, GLuint tex,
+		const mat4 mvp) {
+	glActiveTexture(GL_TEXTURE0);
+	glBindTexture(GL_TEXTURE_2D, tex);
+	if (!gl_use(&pp->rgba, mvp)) {
+		return NULL;
+	}
+	glUniform1i(pp->rgba.tex, 0);
+	return &pp->rgba;
 }
 
 void gl_draw_color_rect(const mat4 mvp, double x, double y, double w, double h,

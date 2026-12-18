@@ -19,6 +19,7 @@ static struct wl_shm *shm;
 static struct xdg_wm_base *wm_base;
 static int width, height;
 static uint32_t color;
+static uint32_t alpha = 0xff; /* AARRGGBB given: a translucent ARGB buffer */
 static bool running = true;
 static struct wl_surface *surface;
 static struct wl_buffer *buffer;
@@ -31,16 +32,19 @@ static struct wl_buffer *make_buffer(void) {
 		exit(1);
 	}
 	uint32_t *px = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	/* premultiplied, as wl_shm ARGB is */
+	uint32_t r = (color >> 16 & 0xff) * alpha / 255, g = (color >> 8 & 0xff) * alpha / 255;
+	uint32_t b = (color & 0xff) * alpha / 255;
 	for (int i = 0; i < width * height; i++) {
-		px[i] = 0xff000000 | color;
+		px[i] = alpha << 24 | r << 16 | g << 8 | b;
 	}
 	munmap(px, size);
 	struct wl_shm_pool *pool = wl_shm_create_pool(shm, fd, size);
-	struct wl_buffer *b = wl_shm_pool_create_buffer(pool, 0, width, height, stride,
-		WL_SHM_FORMAT_XRGB8888);
+	struct wl_buffer *buf = wl_shm_pool_create_buffer(pool, 0, width, height, stride,
+		alpha == 0xff ? WL_SHM_FORMAT_XRGB8888 : WL_SHM_FORMAT_ARGB8888);
 	wl_shm_pool_destroy(pool);
 	close(fd);
-	return b;
+	return buf;
 }
 
 static void wm_base_ping(void *data, struct xdg_wm_base *base, uint32_t serial) {
@@ -104,12 +108,15 @@ static const struct wl_registry_listener registry_listener = {
 
 int main(int argc, char *argv[]) {
 	if (argc < 4) {
-		fprintf(stderr, "usage: %s WIDTH HEIGHT RRGGBB [TITLE]\n", argv[0]);
+		fprintf(stderr, "usage: %s WIDTH HEIGHT [AA]RRGGBB [TITLE]\n", argv[0]);
 		return 1;
 	}
 	width = atoi(argv[1]);
 	height = atoi(argv[2]);
 	color = strtoul(argv[3], NULL, 16) & 0xffffff;
+	if (strlen(argv[3]) == 8) {
+		alpha = strtoul(argv[3], NULL, 16) >> 24;
+	}
 	struct wl_display *display = wl_display_connect(NULL);
 	if (!display) {
 		fprintf(stderr, "cannot connect to the Wayland display\n");

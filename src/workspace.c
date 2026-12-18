@@ -9,8 +9,7 @@
 /* ---------------------------------------------------------------- modes */
 
 bool workspace_animated(struct wz_server *s) {
-	struct wz_effect *cube = effect_find("cube");
-	return cube && fx_on(s, cube);
+	return effects_ws_animator(s) != NULL;
 }
 
 /* Degrees the cube turns per workspace. */

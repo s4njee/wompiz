@@ -1112,7 +1112,8 @@ bogus = 1
 """
 
 EFFECT_NAMES = {"shadows", "wobbly", "dim_inactive", "open_close", "zoom", "scale", "expo",
-                "cube", "hud"}
+                "cube", "hud", "magic_lamp", "burn", "wall", "water", "blur", "switcher",
+                "annotate", "color_filter"}
 
 
 def raw_cmd(wz, line):
@@ -1250,6 +1251,263 @@ def test_effects(binary, solid, node):
             p.wait(timeout=5)
         wz.cmd("idle")
     finally:
+        code = wz.stop()
+        log = wz.logtext()
+        shutil.rmtree(runtime_dir, ignore_errors=True)
+    check(code == 0, f"wompiz exited with status {code}")
+    return log
+
+
+MORE_EFFECTS_CONFIG = """
+[effects]
+magic_lamp = yes
+burn = yes
+water = yes
+blur = yes
+switcher = yes
+annotate = yes
+color_filter = yes
+[water]
+click = no
+"""
+
+KEY_LEFTALT, KEY_ENTER, KEY_Y = 56, 28, 21
+BTN_RIGHT = 0x111
+MOD_ALT = 8
+
+
+def frames(wz):
+    return wz.stats()[0]["frames"]
+
+
+def test_more_effects(binary, solid, node):
+    """The Phase 4 effects, each doing its thing, and each switched off
+    without touching the others."""
+    runtime_dir = tempfile.mkdtemp(prefix="wompiz-test-")
+    os.chmod(runtime_dir, 0o700)
+    wz = Wompiz(binary, runtime_dir, node, MORE_EFFECTS_CONFIG)
+    clients = {}
+
+    def spawn(color, title, w=300, h=200, x=None, y=None):
+        clients[title] = wz.spawn([solid, str(w), str(h), color, title])
+        wz.wait_window(title)
+        if x is not None:
+            wz.cmd(f"move {x} {y} {title}")
+        wz.cmd("idle")
+
+    try:
+        vin = VInput(wz.connect())
+        bare = wz.screenshot()
+        spawn("ff0000", "red", x=100, y=100)
+        spawn("00ff00", "green", x=500, y=100)
+        spawn("0000ff", "blue", x=900, y=100)
+
+        # magic lamp: minimizing takes frames, and the window is gone after
+        f0 = frames(wz)
+        wz.cmd("minimize red")
+        wz.cmd("idle")
+        check(frames(wz) - f0 > 5, f"lamp minimize drew {frames(wz) - f0} frames")
+        shot = wz.screenshot()
+        check(shot.get(250, 200) == bare.get(250, 200), f"red after the lamp: {shot.get(250, 200)}")
+        f0 = frames(wz)
+        wz.cmd("activate red")
+        wz.cmd("idle")
+        check(frames(wz) - f0 > 5, "lamp restore not animated")
+        check(wz.screenshot().get(250, 200) == (255, 0, 0), "red not back after the lamp")
+
+        # burn: closing burns away over many frames and leaves nothing
+        f0 = frames(wz)
+        clients.pop("blue").terminate()
+        wz.wait(lambda: "blue" not in [w["title"] for w in wz.windows()], "blue to close")
+        wz.cmd("idle")
+        check(frames(wz) - f0 > 10, f"burn drew {frames(wz) - f0} frames")
+        shot = wz.screenshot()
+        check(shot.get(1050, 200) == bare.get(1050, 200), f"after burning: {shot.get(1050, 200)}")
+        check(wz.state()["focus"] in ("red", "green"), "focus after close")
+
+        # colour filter: a negative of the focused window, then of the screen
+        wz.cmd("activate green")
+        wz.cmd("idle")
+        wz.cmd("filter-window on")
+        wz.cmd("idle")
+        shot = wz.screenshot()
+        check(shot.get(650, 200) == (255, 0, 255) and shot.get(250, 200) == (255, 0, 0),
+              f"filtered window: {shot.get(650, 200)}, {shot.get(250, 200)}")
+        wz.cmd("filter-screen on")
+        wz.cmd("idle")
+        shot = wz.screenshot()
+        check(shot.get(250, 200) == (0, 255, 255), f"negative screen: {shot.get(250, 200)}")
+        wz.cmd("set color_filter filter grayscale")
+        wz.cmd("idle")
+        g = wz.screenshot().get(250, 200)
+        check(g[0] == g[1] == g[2] and near(g, (54, 54, 54), 3), f"grayscale red: {g}")
+        wz.cmd("filter-screen off")
+        wz.cmd("filter-window off")
+        wz.cmd("idle")
+        check(wz.screenshot().get(650, 200) == (0, 255, 0), "filters not off")
+
+        # annotate: a stroke over everything, then wiped
+        before = wz.screenshot()
+        wz.cmd("annotate 100 500 400 500 400 650")
+        wz.cmd("idle")
+        check(wz.state()["annotations"] == "1", f"annotations: {wz.state()}")
+        shot = wz.screenshot()
+        check(near(shot.get(250, 500), (255, 48, 64), 3), f"stroke: {shot.get(250, 500)}")
+        vin.kbd.key(vin.t(), KEY_LEFTMETA, 1)
+        vin.kbd.key(vin.t(), KEY_LEFTALT, 1)
+        vin.kbd.modifiers(MOD_SUPER | MOD_ALT, 0, 0, 0)
+        vin.drag(700, 500, 900, 600)
+        check(wz.state()["annotations"] == "2", "Super+Alt+drag did not draw")
+        vin.move_to(800, 700)
+        vin.button(True, BTN_RIGHT)
+        vin.button(False, BTN_RIGHT)
+        vin.kbd.key(vin.t(), KEY_LEFTMETA, 0)
+        vin.kbd.key(vin.t(), KEY_LEFTALT, 0)
+        vin.kbd.modifiers(0, 0, 0, 0)
+        vin.conn.roundtrip()
+        wz.cmd("idle")
+        check(wz.state()["annotations"] == "0", "Super+Alt+right click did not wipe")
+        check(wz.screenshot().get(250, 500) == before.get(250, 500), "stroke left behind")
+
+        # shift switcher: Alt+Tab, Tab, let go of Alt: two windows back
+        spawn("ffff00", "yellow", x=300, y=400)
+        wz.cmd("activate green")
+        wz.cmd("activate yellow")
+        wz.cmd("idle")  # most recent first: yellow, green, red
+        vin.kbd.key(vin.t(), KEY_LEFTALT, 1)
+        vin.kbd.modifiers(MOD_ALT, 0, 0, 0)
+        vin.key(KEY_TAB)
+        vin.key(KEY_TAB)
+        wz.cmd("idle")
+        check(wz.state()["switcher"] == "1", "Alt+Tab did not open the switcher")
+        check(wz.state()["focus"] == "yellow", "focus moved before Alt was let go")
+        vin.kbd.key(vin.t(), KEY_LEFTALT, 0)
+        vin.kbd.modifiers(0, 0, 0, 0)
+        vin.conn.roundtrip()
+        wz.cmd("idle")
+        st = wz.state()
+        check(st["switcher"] == "0" and st["focus"] == "red", f"after Alt+Tab+Tab: {st}")
+        vin.kbd.key(vin.t(), KEY_LEFTALT, 1)
+        vin.kbd.modifiers(MOD_ALT, 0, 0, 0)
+        vin.key(KEY_TAB)
+        vin.key(KEY_ESC)
+        vin.kbd.key(vin.t(), KEY_LEFTALT, 0)
+        vin.kbd.modifiers(0, 0, 0, 0)
+        vin.conn.roundtrip()
+        wz.cmd("idle")
+        check(wz.state()["focus"] == "red", "Escape did not cancel the switcher")
+
+        # scale: typing filters by title, Enter picks the match
+        wz.cmd("scale on")
+        wz.cmd("idle")
+        for code in (KEY_Y, KEY_E):
+            vin.key(code)
+        wz.cmd("idle")
+        shot = wz.screenshot()
+        check(not any(shot.get(x, y) in ((255, 0, 0), (0, 255, 0))
+                      for x in range(0, W, 16) for y in range(0, H, 16)),
+              "windows that do not match the filter still shown")
+        vin.key(KEY_ENTER)
+        wz.cmd("idle")
+        st = wz.state()
+        check(st["scale"] == "0" and st["focus"] == "yellow", f"scale filter pick: {st}")
+
+        # water: a drop ripples the screen, which calms down again
+        calm = wz.screenshot()
+        wz.cmd("water 640 360")
+        time.sleep(0.1)
+        n = wz.screenshot().differing(calm)
+        check(n > 2000, f"a drop changed only {n} pixels")
+        wz.cmd("idle")
+        n = wz.screenshot().differing(calm)
+        check(n == 0, f"water not calm again: {n} pixels")
+
+        # blur: what is behind a translucent window is blurred
+        spawn("80f0f0f0", "glass", 500, 300, x=200, y=80)
+        blurred = wz.screenshot()
+        check(near(blurred.get(400, 230), blurred.get(420, 230), 40) and
+              blurred.get(400, 230) != blurred.get(240, 230),
+              "blur missing")
+        wz.cmd("effect blur off")
+        wz.cmd("idle")
+        sharp = wz.screenshot()
+        n = sharp.differing(blurred)
+        check(n > 2000, f"turning blur off changed {n} pixels")
+        # the edge of red under the glass is sharp without blur
+        check(abs(sharp.get(398, 230)[0] - sharp.get(402, 230)[0]) > 50,
+              f"sharp edge: {sharp.get(398, 230)} {sharp.get(402, 230)}")
+        check(abs(blurred.get(398, 230)[0] - blurred.get(402, 230)[0]) < 40,
+              f"blurred edge: {blurred.get(398, 230)} {blurred.get(402, 230)}")
+
+        # the cube's shapes and extras all draw, and differently
+        wz.cmd("cube 30")
+        wz.cmd("idle")
+        shots = {"cube": wz.screenshot()}
+        for opt, val in (("shape", "cylinder"), ("shape", "sphere"), ("inside", "yes"),
+                         ("windows_3d", "yes")):
+            wz.cmd(f"set cube {opt} {val}")
+            wz.cmd("cube 30")
+            wz.cmd("idle")
+            shots[val] = wz.screenshot()
+            for other, s in shots.items():
+                if other != val:
+                    check(shots[val].differing(s) > 1000, f"{val} looks like {other}")
+            if opt == "inside":
+                wz.cmd("set cube inside no")
+            if opt == "shape" and val == "sphere":
+                wz.cmd("set cube shape cube")
+        check(raw_cmd(wz, "cube off").startswith("error"), "'cube off' taken as an angle")
+        wz.cmd("cube release")
+        wz.cmd("set cube windows_3d no")
+        wz.cmd("idle")
+
+        # auto-rotate when idle, stopped by input
+        wz.cmd("set cube auto_rotate 1")
+        f0 = frames(wz)
+        time.sleep(2.5)
+        check(frames(wz) - f0 > 10, "the cube did not turn by itself")
+        vin.move_to(640, 360)
+        wz.cmd("idle")
+        check(wz.state()["ws"] == "0", f"auto-rotate left {wz.state()['ws']}")
+        wz.cmd("set cube auto_rotate 0")
+
+        # the wall instead of the cube
+        wz.cmd("effect cube off")
+        wz.cmd("effect wall on")
+        f0 = frames(wz)
+        wz.cmd("workspace 1")
+        wz.wait(lambda: wz.stats()[0]["mode"] == "wall", "the wall to draw the switch")
+        wz.cmd("idle")
+        check(frames(wz) - f0 > 5, "the wall did not slide")
+        wz.cmd("workspace 0")
+        wz.cmd("idle")
+        wz.cmd("effect wall off")
+        wz.cmd("effect cube on")
+
+        # each switched off: the plain behaviour again
+        for name in ("magic_lamp", "burn", "water", "switcher", "annotate", "color_filter"):
+            wz.cmd(f"effect {name} off")
+        check(raw_cmd(wz, "annotate clear").startswith("error"), "annotate while off")
+        f0 = frames(wz)
+        wz.cmd("minimize yellow")
+        wz.cmd("idle")
+        check(frames(wz) - f0 > 3, "open_close did not take minimize back")
+        vin.kbd.key(vin.t(), KEY_LEFTALT, 1)
+        vin.kbd.modifiers(MOD_ALT, 0, 0, 0)
+        vin.key(KEY_TAB)
+        vin.kbd.key(vin.t(), KEY_LEFTALT, 0)
+        vin.kbd.modifiers(0, 0, 0, 0)
+        vin.conn.roundtrip()
+        wz.cmd("idle")
+        check(wz.state()["switcher"] == "0", "switcher came up while off")
+        for p in clients.values():
+            p.terminate()
+            p.wait(timeout=5)
+        wz.cmd("idle")
+    finally:
+        for p in clients.values():
+            if p.poll() is None:
+                p.kill()
         code = wz.stop()
         log = wz.logtext()
         shutil.rmtree(runtime_dir, ignore_errors=True)
@@ -1502,7 +1760,8 @@ def main():
         log = wz.logtext()
         shutil.rmtree(runtime_dir, ignore_errors=True)
 
-    for extra in (test_config_file, test_config_reload, test_effects, test_settings_app):
+    for extra in (test_config_file, test_config_reload, test_effects, test_more_effects,
+                  test_settings_app):
         if only and extra.__name__ not in only:
             continue
         ran += 1

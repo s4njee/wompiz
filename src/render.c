@@ -119,7 +119,7 @@ static void paint_mvp(mat4 out, const mat4 proj, const struct wz_window_paint *w
 	m_mul(out, proj, a);
 }
 
-static void render_view(const struct wz_paint_ctx *pc, struct wz_view *v,
+void render_window(const struct wz_paint_ctx *pc, struct wz_view *v,
 		const mat4 proj) {
 	struct wz_server *s = pc->server;
 	struct wlr_surface *surface = view_surface(v);
@@ -138,6 +138,7 @@ static void render_view(const struct wz_paint_ctx *pc, struct wz_view *v,
 	struct wlr_box frame = view_frame_box(v);
 	const struct wz_deform *d = &wp.deform;
 	float alpha = wp.alpha, dim = wp.dim;
+	gl_set_color_matrix(wp.color);
 
 	for (int i = 0; i < effects_count(); i++) {
 		struct wz_effect *fx = effect_at(i);
@@ -160,6 +161,7 @@ static void render_view(const struct wz_paint_ctx *pc, struct wz_view *v,
 	}
 	struct surf_ctx ctx = { .mvp = mvp, .d = *d, .alpha = alpha, .dim = dim };
 	view_for_each_surface(v, draw_surface_iter, &ctx);
+	gl_set_color_matrix(NULL);
 	for (int i = 0; i < effects_count(); i++) {
 		struct wz_effect *fx = effect_at(i);
 		if (fx->paint_window_over && fx_on(s, fx)) {
@@ -220,6 +222,12 @@ static void render_layer(struct wz_output *o, int layer, const mat4 proj) {
 		if (!l->mapped) {
 			continue;
 		}
+		for (int i = 0; i < effects_count(); i++) {
+			struct wz_effect *fx = effect_at(i);
+			if (fx->paint_layer_under && fx_on(o->server, fx)) {
+				fx->paint_layer_under(o, l, proj);
+			}
+		}
 		struct surf_ctx ctx = { .mvp = proj, .d = { .x = l->x, .y = l->y },
 			.alpha = 1, .dim = 1 };
 		wlr_layer_surface_v1_for_each_surface(l->ls, draw_surface_iter, &ctx);
@@ -227,6 +235,11 @@ static void render_layer(struct wz_output *o, int layer, const mat4 proj) {
 }
 
 void render_workspace(struct wz_output *o, int ws, const mat4 proj, bool live) {
+	render_workspace_ex(o, ws, proj, live, true);
+}
+
+void render_workspace_ex(struct wz_output *o, int ws, const mat4 proj, bool live,
+		bool windows) {
 	struct wz_server *s = o->server;
 	struct wz_paint_ctx pc = { .server = s, .output = o, .ws = ws, .live = live };
 	wallpaper_draw(s, proj, ws % MAX_WS, o->box.x, o->box.y, o->box.width,
@@ -237,8 +250,8 @@ void render_workspace(struct wz_output *o, int ws, const mat4 proj, bool live) {
 	struct wz_view *top = NULL;
 	struct wz_view *v;
 	wl_list_for_each_reverse(v, &s->views, link) {
-		if (v->mapped && v->ws == ws) {
-			render_view(&pc, v, proj);
+		if (v->mapped && v->ws == ws && windows) {
+			render_window(&pc, v, proj);
 			if (!v->minimized) {
 				top = v;
 			}
@@ -299,6 +312,41 @@ void render_output_cleanup(struct wz_output *o) {
 	memset(o->ws_fbo, 0, sizeof(o->ws_fbo));
 	memset(o->ws_tex, 0, sizeof(o->ws_tex));
 	o->fbo_w = o->fbo_h = o->fbo_n = 0;
+	if (o->post_fbo[0]) {
+		glDeleteFramebuffers(2, o->post_fbo);
+		glDeleteTextures(2, o->post_tex);
+	}
+	memset(o->post_fbo, 0, sizeof(o->post_fbo));
+	memset(o->post_tex, 0, sizeof(o->post_tex));
+	o->post_w = o->post_h = 0;
+}
+
+/* Two buffer-sized targets for post-processing effects to pass the frame
+ * between. */
+static void ensure_post(struct wz_output *o, int w, int h) {
+	if (o->post_fbo[0] && o->post_w == w && o->post_h == h) {
+		return;
+	}
+	if (o->post_fbo[0]) {
+		glDeleteFramebuffers(2, o->post_fbo);
+		glDeleteTextures(2, o->post_tex);
+	}
+	glGenTextures(2, o->post_tex);
+	glGenFramebuffers(2, o->post_fbo);
+	for (int i = 0; i < 2; i++) {
+		glBindTexture(GL_TEXTURE_2D, o->post_tex[i]);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+		glBindFramebuffer(GL_FRAMEBUFFER, o->post_fbo[i]);
+		glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
+			o->post_tex[i], 0);
+	}
+	glBindTexture(GL_TEXTURE_2D, 0);
+	o->post_w = w;
+	o->post_h = h;
 }
 
 /* Each workspace is drawn upright (no output transform) into a texture
@@ -313,12 +361,13 @@ static void render_faces(struct wz_output *o, GLint target_fb, int pw, int ph,
 	mat4 proj;
 	m_ortho_box(proj, &o->box);
 	int vw = (int)ceilf(tw * res), vh = (int)ceilf(th * res);
-	for (int i = 0; i < n; i++) {
+	for (int i = 0; i < n && !(o->face_flags & WZ_FACES_NONE); i++) {
 		glBindFramebuffer(GL_FRAMEBUFFER, o->ws_fbo[i]);
 		glViewport(0, 0, vw, vh);
 		glClearColor(0, 0, 0, 1);
 		glClear(GL_COLOR_BUFFER_BIT);
-		render_workspace(o, i, proj, false);
+		render_workspace_ex(o, i, proj, false,
+			!(o->face_flags & WZ_FACES_NO_WINDOWS));
 	}
 	glBindFramebuffer(GL_FRAMEBUFFER, target_fb);
 	glViewport(0, 0, pw, ph);
@@ -638,6 +687,15 @@ void render_output(struct wz_output *o) {
 	/* an effect that draws the whole output (cube, expo) */
 	float key[4] = { 0 };
 	struct wz_effect *painter = locked ? NULL : effects_output_painter(o, key);
+	/* effects that change the whole finished frame (water, colour filters) */
+	struct wz_effect *posts[WZ_MAX_EFFECTS];
+	int npost = 0;
+	for (int i = 0; i < effects_count() && !locked; i++) {
+		struct wz_effect *fx = effect_at(i);
+		if (fx->post && fx->paint_post && fx_on(s, fx) && fx->post(o)) {
+			posts[npost++] = fx;
+		}
+	}
 	output_update_vrr(o, &state);
 
 	/* effects make their textures now: not possible inside a render pass */
@@ -653,7 +711,7 @@ void render_output(struct wz_output *o) {
 	}
 	double overlay_ms = ms_since(&h0); /* overlays (the HUD) don't count */
 
-	if (!painter && try_scanout(o, &state, overlay)) {
+	if (!painter && !npost && try_scanout(o, &state, overlay)) {
 		bool ok = wlr_output_commit_state(wo, &state);
 		wlr_output_state_finish(&state);
 		if (ok) {
@@ -679,7 +737,7 @@ void render_output(struct wz_output *o) {
 		o->scanned_out = false;
 		wlr_damage_ring_add_whole(&o->damage_ring);
 	}
-	if (!plain || s->animating) {
+	if (!plain || s->animating || npost) {
 		wlr_damage_ring_add_whole(&o->damage_ring);
 	}
 
@@ -733,6 +791,13 @@ void render_output(struct wz_output *o) {
 		glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
 		glBindBuffer(GL_ARRAY_BUFFER, 0);
 		glClearColor(0, 0, 0, 1);
+		/* with post-processing, the frame goes into a texture first */
+		GLint draw_fb = fb;
+		if (npost) {
+			ensure_post(o, pw, ph);
+			draw_fb = o->post_fbo[0];
+			glBindFramebuffer(GL_FRAMEBUFFER, draw_fb);
+		}
 
 		if (locked) {
 			if (timing) {
@@ -745,14 +810,16 @@ void render_output(struct wz_output *o) {
 			if (timing) {
 				gpu_query_begin(o, 0);
 			}
-			render_faces(o, fb, pw, ph, face_res);
+			render_faces(o, draw_fb, pw, ph, face_res);
 			if (timing) {
 				gpu_query_end();
 				gpu_query_begin(o, 1);
 			}
 			glClear(GL_COLOR_BUFFER_BIT);
 			painter->paint_output(o);
-			paint_overlays(o);
+			if (!npost) {
+				paint_overlays(o);
+			}
 		} else if (pixman_region32_not_empty(&damage)) {
 			if (timing) {
 				gpu_query_begin(o, 1);
@@ -780,11 +847,26 @@ void render_output(struct wz_output *o) {
 				}
 				glClear(GL_COLOR_BUFFER_BIT);
 				render_workspace(o, s->ws, proj, true);
-				paint_overlays(o);
+				if (!npost) {
+					paint_overlays(o);
+				}
 			}
 			glDisable(GL_SCISSOR_TEST);
 		} else {
 			timing = false; /* nothing drawn */
+		}
+		/* each post effect draws the frame so far into the next target,
+		 * the last one onto the output */
+		for (int i = 0; i < npost; i++) {
+			GLint dst = i == npost - 1 ? fb : (GLint)o->post_fbo[(i + 1) % 2];
+			glBindFramebuffer(GL_FRAMEBUFFER, dst);
+			glViewport(0, 0, pw, ph);
+			glDisable(GL_SCISSOR_TEST);
+			glClear(GL_COLOR_BUFFER_BIT);
+			posts[i]->paint_post(o, o->post_tex[i % 2]);
+			if (i == npost - 1) {
+				paint_overlays(o);
+			}
 		}
 		if (timing) {
 			gpu_query_end();

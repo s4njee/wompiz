@@ -292,11 +292,6 @@ static struct wlr_texture *render_title(struct wz_server *s, const struct wz_tit
 	return tex;
 }
 
-static const char *view_title_text(struct wz_view *v) {
-	const char *t = v->xdg ? v->xdg->title : v->xw->title;
-	return t ? t : "";
-}
-
 static void drop_texture(struct wz_view *v) {
 	if (v->deco_tex) {
 		wlr_texture_destroy(v->deco_tex);
@@ -328,7 +323,7 @@ void deco_prepare(struct wz_server *s) {
 			.pressed = s->deco_pressed == v ? s->deco_pressed_part : DECO_NONE,
 			.generation = s->deco_generation,
 		};
-		const char *title = view_title_text(v);
+		const char *title = view_title(v);
 		if (v->deco_tex && look_equal(&l, &v->deco_look) &&
 				v->deco_title && !strcmp(title, v->deco_title)) {
 			continue;

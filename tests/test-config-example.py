@@ -21,7 +21,7 @@ for line in open(example).read().splitlines():
     m = re.match(r"(?:# )?\[(.+)\]$", line)  # "# [output X]" starts one too
     if m:
         section = m.group(1)
-    m = re.match(r"# (\w+) = (.*)", line)
+    m = re.match(r"# (\w+) =(?: (.*))?$", line)
     if m and section in sections:
         line = line[2:]
         documented.add((section, m.group(1)))

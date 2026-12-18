@@ -152,15 +152,10 @@ static void reply(struct ipc_client *c, const char *fmt, ...) {
 	send_all(c, line, n);
 }
 
-static const char *title_of(struct wz_view *v) {
-	const char *t = v->xdg ? v->xdg->title : v->xw->title;
-	return t ? t : "";
-}
-
 static struct wz_view *find_view(const char *title) {
 	struct wz_view *v;
 	wl_list_for_each(v, &ipc.server->views, link) {
-		if (v->mapped && title && !strcmp(title_of(v), title)) {
+		if (v->mapped && title && !strcmp(view_title(v), title)) {
 			return v;
 		}
 	}
@@ -196,7 +191,7 @@ static void list_windows(struct ipc_client *c) {
 		}
 		*f = '\0';
 		reply(c, "%d %d %d %d %d %d %s %s", v->ws, g.x, g.y,
-			g.width, g.height, v->mapped, flags, title_of(v));
+			g.width, g.height, v->mapped, flags, view_title(v));
 	}
 }
 
@@ -236,7 +231,7 @@ static struct json_object *window_json(struct wz_view *v) {
 	struct wlr_box g = view_geo(v);
 	const char *app = v->xdg ? v->xdg->app_id : v->xw->class;
 	json_object_object_add(o, "id", json_object_new_int64(v->id));
-	json_object_object_add(o, "title", json_object_new_string(title_of(v)));
+	json_object_object_add(o, "title", json_object_new_string(view_title(v)));
 	json_object_object_add(o, "app_id", json_object_new_string(app ? app : ""));
 	json_object_object_add(o, "workspace", json_object_new_int(v->ws));
 	json_object_object_add(o, "x", json_object_new_int(g.x));
@@ -535,7 +530,9 @@ static void run_command(struct ipc_client *c, char *line) {
 			reply(c, "error effect %s is off", fx_act->name);
 			return;
 		}
-		if (!effects_action(s, cmd, arg)) {
+		/* the action gets the whole rest of the line ("water 300 200") */
+		const char *all = arg ? rest_after(copy, 1) : NULL;
+		if (!effects_action(s, cmd, all && *all ? all : NULL)) {
 			reply(c, "error %s: bad argument", cmd);
 			return;
 		}
@@ -603,7 +600,7 @@ static void run_command(struct ipc_client *c, char *line) {
 		reply(c, "ok ws=%d workspaces=%d %slocked=%d lock_client=%d "
 			"cursor=%.0f,%.0f idle_inhibited=%d focus=%s", s->ws, s->num_ws, st,
 			s->locked, s->lock != NULL, s->cursor->x, s->cursor->y, s->idle_inhibited,
-			f ? title_of(f) : "");
+			f ? view_title(f) : "");
 		return;
 	} else if (!strcmp(cmd, "move") && arg && arg2) {
 		struct wz_view *v = find_view(rest_after(copy, 3));

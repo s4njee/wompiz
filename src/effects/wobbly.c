@@ -56,7 +56,7 @@ static void paint_window(const struct wz_paint_ctx *pc, struct wz_view *v,
 }
 
 static void window_event(struct wz_server *s, struct wz_view *v,
-		const struct wz_window_event *e) {
+		struct wz_window_event *e) {
 	struct window *w;
 	switch (e->type) {
 	case WZ_WIN_GRAB:

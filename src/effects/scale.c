@@ -1,7 +1,10 @@
 /*
  * Scale: the window picker. Every window of the workspace, minimized ones
- * too, is laid out side by side; click one to bring it to the front.
+ * too, is laid out side by side with its title under it; click one to
+ * bring it to the front. Typing filters the windows by title (or app id):
+ * Enter picks the first match, Backspace and Escape edit the filter.
  */
+#define _GNU_SOURCE /* strcasestr */
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -12,12 +15,16 @@
 #include <xkbcommon/xkbcommon.h>
 #include "../wompiz.h"
 
-enum { OPT_SPACING, OPT_DIM };
+enum { OPT_SPACING, OPT_DIM, OPT_TITLES, OPT_FILTER };
 static const struct wz_option options[] = {
 	[OPT_SPACING] = { "spacing", "Spacing", "Pixels between the windows",
 		WZ_OPT_INT, "60", 0, 400 },
 	[OPT_DIM] = { "dim", "Others' brightness",
 		"How bright the windows not under the pointer are", WZ_OPT_FLOAT, "0.7", 0, 1 },
+	[OPT_TITLES] = { "titles", "Titles", "Show each window's title under it",
+		WZ_OPT_BOOL, "yes" },
+	[OPT_FILTER] = { "filter", "Type to filter",
+		"Typing shows only the windows whose title has the text", WZ_OPT_BOOL, "yes" },
 	{ 0 },
 };
 
@@ -26,11 +33,28 @@ static struct wz_effect fx;
 static struct {
 	double t, target;
 	struct wz_view *hover;
+	char filter[128];
+	struct wlr_texture *filter_tex; /* the filter text, drawn at the top */
+	int filter_w, filter_h;
+	bool filter_dirty;
+	struct wz_output *out; /* where the windows are laid out */
 } sc;
 
 struct slot {
 	double x, y, s; /* centre and scale */
+	bool match; /* passes the filter */
+	struct wlr_texture *label; /* its title */
+	int label_w, label_h;
+	char *label_text;
+	float label_scale;
 };
+
+static bool matches(struct wz_view *v) {
+	if (!sc.filter[0]) {
+		return true;
+	}
+	return strcasestr(view_title(v), sc.filter) || strcasestr(view_app_id(v), sc.filter);
+}
 
 static struct slot *get(struct wz_view *v) {
 	void **p = fx_window_data(v, &fx);
@@ -45,11 +69,13 @@ static void layout(struct wz_server *s) {
 	if (!o) {
 		return;
 	}
+	sc.out = o;
 	int n = 0;
 	struct wz_view *v;
 	wl_list_for_each(v, &s->views, link) {
 		if (v->mapped && v->ws == s->ws) {
-			n++;
+			get(v)->match = matches(v);
+			n += get(v)->match;
 		}
 	}
 	if (n == 0) {
@@ -62,7 +88,7 @@ static void layout(struct wz_server *s) {
 	/* stable order: oldest first, i.e. walk the list back to front */
 	int i = 0;
 	wl_list_for_each_reverse(v, &s->views, link) {
-		if (!v->mapped || v->ws != s->ws) {
+		if (!v->mapped || v->ws != s->ws || !get(v)->match) {
 			continue;
 		}
 		int col = i % cols, row = i / cols;
@@ -85,6 +111,8 @@ static void set_open(struct wz_server *s, bool open) {
 		if (s->overview || !top_view(s)) {
 			return; /* another overview (expo) is up, or nothing to pick */
 		}
+		sc.filter[0] = '\0';
+		sc.filter_dirty = true;
 		layout(s);
 		sc.target = 1;
 		sc.hover = NULL;
@@ -114,6 +142,10 @@ static void paint_window(const struct wz_paint_ctx *pc, struct wz_view *v,
 		return;
 	}
 	double se = ease(sc.t);
+	if (!sl->match && sc.target > 0) {
+		wp->visible = false; /* filtered out */
+		return;
+	}
 	if (v->minimized) {
 		wp->visible = true;
 		wp->alpha *= se; /* faded in */
@@ -134,6 +166,92 @@ static void paint_over(const struct wz_paint_ctx *pc, struct wz_view *v,
 	double scale = sqrt(fabs(wp->m[0] * wp->m[3] - wp->m[1] * wp->m[2]));
 	gl_draw_frame_rect(mvp, frame.x + v->x, frame.y + v->y, frame.width, frame.height,
 		4 / fmax(scale, 0.05), 0.35, 0.65, 1.0, ease(sc.t));
+}
+
+/* Labels are made before the frame (not possible while drawing). */
+static bool prepare_output(struct wz_output *o) {
+	struct wz_server *s = o->server;
+	if (sc.t <= 0.001 || o != sc.out) {
+		return false;
+	}
+	float scale = o->wlr_output->scale;
+	if (fx_bool(s, &fx, OPT_TITLES)) {
+		const float fg[4] = { 1, 1, 1, 1 }, bg[4] = { 0, 0, 0, 0.6f };
+		struct wz_view *v;
+		wl_list_for_each(v, &s->views, link) {
+			struct slot *sl = *fx_window_data(v, &fx);
+			if (!sl || !v->mapped || v->ws != s->ws) {
+				continue;
+			}
+			const char *title = view_title(v);
+			if (sl->label && sl->label_scale == scale && sl->label_text &&
+					!strcmp(sl->label_text, title)) {
+				continue;
+			}
+			if (sl->label) {
+				wlr_texture_destroy(sl->label);
+			}
+			free(sl->label_text);
+			sl->label_text = strdup(title);
+			sl->label_scale = scale;
+			double width = view_width(v) * sl->s;
+			sl->label = *title ? text_texture(s, title, "Sans 10", scale, fg, bg, 6,
+				fmax(80, width), &sl->label_w, &sl->label_h) : NULL;
+		}
+	}
+	if (sc.filter_dirty) {
+		sc.filter_dirty = false;
+		if (sc.filter_tex) {
+			wlr_texture_destroy(sc.filter_tex);
+			sc.filter_tex = NULL;
+		}
+		if (sc.filter[0]) {
+			const float fg[4] = { 1, 1, 1, 1 }, bg[4] = { 0.1f, 0.3f, 0.6f, 0.85f };
+			sc.filter_tex = text_texture(s, sc.filter, "Sans Bold 16", scale, fg, bg, 14,
+				o->box.width * 0.6, &sc.filter_w, &sc.filter_h);
+		}
+	}
+	return true;
+}
+
+static void paint_workspace(const struct wz_paint_ctx *pc, const mat4 proj,
+		enum wz_paint_stage stage) {
+	struct wz_server *s = pc->server;
+	if (!shown(pc) || pc->output != sc.out) {
+		return;
+	}
+	double se = ease(sc.t);
+	float a = clampd((se - 0.6) / 0.4, 0, 1);
+	if (fx_bool(s, &fx, OPT_TITLES) && a > 0) {
+		struct wz_view *v;
+		wl_list_for_each(v, &s->views, link) {
+			struct slot *sl = *fx_window_data(v, &fx);
+			if (!sl || !sl->label || !v->mapped || v->ws != s->ws || !sl->match) {
+				continue;
+			}
+			struct wlr_box f = view_frame_box(v);
+			double bottom = sl->y + (f.y + f.height - view_height(v) / 2.0) * sl->s;
+			struct wz_deform d = { .x = sl->x - sl->label_w / 2.0, .y = bottom + 8 };
+			gl_draw_texture(sl->label, proj, &d, 0, 0, sl->label_w, sl->label_h, NULL, a, 1);
+		}
+	}
+	if (sc.filter_tex) {
+		struct wlr_box b = sc.out->usable;
+		struct wz_deform d = { .x = b.x + (b.width - sc.filter_w) / 2.0, .y = b.y + 16 };
+		gl_draw_texture(sc.filter_tex, proj, &d, 0, 0, sc.filter_w, sc.filter_h, NULL,
+			se, 1);
+	}
+}
+
+static void slot_free(struct slot *sl) {
+	if (!sl) {
+		return;
+	}
+	if (sl->label) {
+		wlr_texture_destroy(sl->label);
+	}
+	free(sl->label_text);
+	free(sl);
 }
 
 static bool motion(struct wz_server *s, uint32_t time) {
@@ -167,12 +285,73 @@ static bool axis(struct wz_server *s, const struct wlr_pointer_axis_event *e,
 	return sc.target > 0 && !(mods & WLR_MODIFIER_LOGO);
 }
 
+static void filter_changed(struct wz_server *s) {
+	sc.filter_dirty = true;
+	if (sc.hover && !matches(sc.hover)) {
+		sc.hover = NULL;
+	}
+	layout(s);
+	server_damage(s);
+}
+
+/* the first window that passes the filter, in layout order */
+static struct wz_view *first_match(struct wz_server *s) {
+	struct wz_view *v, *found = NULL;
+	wl_list_for_each_reverse(v, &s->views, link) {
+		if (v->mapped && v->ws == s->ws && matches(v)) {
+			found = v;
+			break;
+		}
+	}
+	return found;
+}
+
 static bool key(struct wz_server *s, uint32_t sym, uint32_t mods) {
-	if (sym == XKB_KEY_Escape && sc.target > 0) {
-		set_open(s, false);
+	if (sc.target <= 0) {
+		return false;
+	}
+	size_t len = strlen(sc.filter);
+	if (sym == XKB_KEY_Escape) {
+		if (len) {
+			sc.filter[0] = '\0'; /* first Escape clears the filter */
+			filter_changed(s);
+		} else {
+			set_open(s, false);
+		}
 		return true;
 	}
-	return false;
+	if (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter) {
+		struct wz_view *v = sc.hover ? sc.hover : first_match(s);
+		set_open(s, false);
+		if (v) {
+			view_activate(v);
+		}
+		return true;
+	}
+	if (!fx_bool(s, &fx, OPT_FILTER) ||
+			(mods & (WLR_MODIFIER_CTRL | WLR_MODIFIER_ALT | WLR_MODIFIER_LOGO))) {
+		return false;
+	}
+	if (sym == XKB_KEY_BackSpace) {
+		while (len > 0 && (sc.filter[len - 1] & 0xc0) == 0x80) {
+			len--; /* back over a whole UTF-8 character */
+		}
+		if (len > 0) {
+			sc.filter[len - 1] = '\0';
+			filter_changed(s);
+		}
+		return true;
+	}
+	char buf[8];
+	int n = xkb_keysym_to_utf8(sym, buf, sizeof(buf));
+	if (n <= 1 || (unsigned char)buf[0] < 0x20 || buf[0] == 0x7f) {
+		return false; /* not a printable character (n counts the NUL) */
+	}
+	if (len + n < sizeof(sc.filter)) {
+		memcpy(sc.filter + len, buf, n);
+		filter_changed(s);
+	}
+	return true;
 }
 
 static void cancel(struct wz_server *s) {
@@ -180,7 +359,7 @@ static void cancel(struct wz_server *s) {
 }
 
 static void window_event(struct wz_server *s, struct wz_view *v,
-		const struct wz_window_event *e) {
+		struct wz_window_event *e) {
 	switch (e->type) {
 	case WZ_WIN_UNMAP:
 	case WZ_WIN_MINIMIZE:
@@ -199,7 +378,7 @@ static void window_event(struct wz_server *s, struct wz_view *v,
 		if (sc.hover == v) {
 			sc.hover = NULL;
 		}
-		free(*fx_window_data(v, &fx));
+		slot_free(*fx_window_data(v, &fx));
 		*fx_window_data(v, &fx) = NULL;
 		break;
 	default:
@@ -213,6 +392,19 @@ static bool tick(struct wz_server *s, double dt) {
 
 static bool active(struct wz_server *s) {
 	return sc.t > 0.001;
+}
+
+static void finish(struct wz_server *s) {
+	if (sc.filter_tex) {
+		wlr_texture_destroy(sc.filter_tex);
+		sc.filter_tex = NULL;
+	}
+}
+
+static void output_destroy(struct wz_output *o) {
+	if (sc.out == o) {
+		sc.out = NULL;
+	}
 }
 
 static void configure(struct wz_server *s) {
@@ -245,10 +437,14 @@ static struct wz_effect fx = {
 	.order = 30,
 	.options = options,
 	.configure = configure,
+	.finish = finish,
 	.tick = tick,
 	.active = active,
 	.paint_window = paint_window,
 	.paint_window_over = paint_over,
+	.paint_workspace = paint_workspace,
+	.prepare_output = prepare_output,
+	.output_destroy = output_destroy,
 	.button = button,
 	.motion = motion,
 	.axis = axis,

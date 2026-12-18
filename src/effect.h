@@ -26,6 +26,7 @@ struct wz_view;
 struct wlr_pointer_button_event;
 struct wlr_pointer_axis_event;
 struct wz_config;
+struct wz_layer;
 struct json_object;
 
 #define WZ_MAX_EFFECTS 32
@@ -66,6 +67,7 @@ struct wz_window_paint {
 	 * deformation: x' = m[0] x + m[2] y + m[4], y' = m[1] x + m[3] y + m[5] */
 	double m[6];
 	struct wz_deform deform; /* the window's shape (wobbly), rigid by default */
+	const float *color; /* colour matrix (see gl_set_color_matrix), or NULL */
 };
 
 /* Pushes "scale by s around (ox, oy), then put that point at (tx, ty)". */
@@ -100,6 +102,15 @@ enum wz_window_event_type {
 struct wz_window_event {
 	enum wz_window_event_type type;
 	double x, y;
+	/* an earlier effect animates this event (magic lamp minimize, burn
+	 * close): later ones should not animate it too */
+	bool claimed;
+};
+
+/* o->face_flags, set by a `faces` hook: how to draw the faces */
+enum {
+	WZ_FACES_NONE = 1, /* none: the effect draws everything itself */
+	WZ_FACES_NO_WINDOWS = 2, /* the workspaces without their windows */
 };
 
 struct wz_effect {
@@ -107,6 +118,9 @@ struct wz_effect {
 	const char *label, *description, *category;
 	bool default_on;
 	int order;
+	/* animates workspace switches (cube, wall): the first one on does,
+	 * the others stay out of the way */
+	bool switches_workspaces;
 	const struct wz_option *options; /* ends with { 0 } */
 
 	/* set by the registry */
@@ -128,7 +142,7 @@ struct wz_effect {
 	 * faces: true to draw o this frame, from every workspace drawn into
 	 * o->ws_tex first (the top-left o->face_res of each). key: up to 4
 	 * numbers that describe the view: while they change, faces are drawn
-	 * at half size. */
+	 * at half size. It may set o->face_flags (WZ_FACES_*). */
 	bool (*faces)(struct wz_output *o, float key[4]);
 	void (*paint_output)(struct wz_output *o);
 	/* the plain workspace's projection (screen zoom) */
@@ -148,6 +162,15 @@ struct wz_effect {
 	 * added); true if it will draw an overlay on o (no scan-out then) */
 	bool (*prepare_output)(struct wz_output *o);
 	void (*paint_overlay)(struct wz_output *o); /* over everything */
+	/* under each layer-shell surface (panels) */
+	void (*paint_layer_under)(struct wz_output *o, struct wz_layer *l, const mat4 proj);
+	/* post-processing: post says whether it changes o's whole frame this
+	 * time; then the frame is drawn into a texture first, and paint_post
+	 * draws it (buffer-sized, buffer orientation: uv 0..1 over NDC -1..1)
+	 * onto the bound framebuffer. Effects chain in order. Overlays (the
+	 * HUD) come after. */
+	bool (*post)(struct wz_output *o);
+	void (*paint_post)(struct wz_output *o, GLuint tex);
 
 	/* pointer: true if handled. While s->grab_effect is this effect, it
 	 * gets every button and motion. */
@@ -159,11 +182,13 @@ struct wz_effect {
 
 	/* keys: true if handled (before key bindings; Escape in overviews) */
 	bool (*key)(struct wz_server *s, uint32_t sym, uint32_t mods);
+	/* the held modifiers changed (Alt let go: the switcher picks) */
+	void (*modifiers)(struct wz_server *s, uint32_t mods);
 	/* drop any overview or grab (screen lock, Escape, a workspace jump) */
 	void (*cancel)(struct wz_server *s);
 
 	void (*window_event)(struct wz_server *s, struct wz_view *v,
-		const struct wz_window_event *e);
+		struct wz_window_event *e);
 	void (*workspace_changed)(struct wz_server *s);
 	void (*output_destroy)(struct wz_output *o); /* free per-output data */
 
@@ -213,6 +238,9 @@ void effects_configure(struct wz_server *s); /* after a config change */
 bool effects_any_active(struct wz_server *s);
 void effects_window_event(struct wz_server *s, struct wz_view *v,
 	enum wz_window_event_type type, double x, double y);
+void effects_modifiers(struct wz_server *s, uint32_t mods);
+/* the effect animating workspace switches, if any */
+struct wz_effect *effects_ws_animator(struct wz_server *s);
 void effects_paint_window(const struct wz_paint_ctx *pc, struct wz_view *v,
 	struct wz_window_paint *wp);
 bool effects_button(struct wz_server *s, const struct wlr_pointer_button_event *e,

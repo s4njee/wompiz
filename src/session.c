@@ -314,14 +314,6 @@ static void new_decoration(struct wl_listener *listener, void *data) {
 
 /* ------------------------------------------------------ foreign toplevels */
 
-static const char *view_title(struct wz_view *v) {
-	return v->xdg ? v->xdg->title : v->xw->title;
-}
-
-static const char *view_app_id(struct wz_view *v) {
-	return v->xdg ? v->xdg->app_id : v->xw->class;
-}
-
 static void toplevel_update_names(struct wz_view *v) {
 	const char *title = view_title(v), *app_id = view_app_id(v);
 	if (v->ftl) {
@@ -376,6 +368,23 @@ static void ftl_fullscreen(struct wl_listener *listener, void *data) {
 	view_set_fullscreen(v, e->fullscreen);
 }
 
+/* A taskbar says where it shows the window, relative to one of its
+ * surfaces: minimize animations aim there. */
+static void ftl_set_rectangle(struct wl_listener *listener, void *data) {
+	struct wz_view *v = wl_container_of(listener, v, ftl_set_rectangle);
+	struct wlr_foreign_toplevel_handle_v1_set_rectangle_event *e = data;
+	v->icon_box = (struct wlr_box){ 0 };
+	if (!e->surface || e->width <= 0 || e->height <= 0) {
+		return;
+	}
+	struct wlr_layer_surface_v1 *ls =
+		wlr_layer_surface_v1_try_from_wlr_surface(e->surface);
+	struct wz_layer *l = ls ? ls->data : NULL;
+	if (l) {
+		v->icon_box = (struct wlr_box){ l->x + e->x, l->y + e->y, e->width, e->height };
+	}
+}
+
 void toplevel_update_state(struct wz_view *v) {
 	if (!v->ftl) {
 		return;
@@ -415,6 +424,8 @@ void toplevel_map(struct wz_view *v) {
 	wl_signal_add(&v->ftl->events.request_minimize, &v->ftl_minimize);
 	v->ftl_fullscreen.notify = ftl_fullscreen;
 	wl_signal_add(&v->ftl->events.request_fullscreen, &v->ftl_fullscreen);
+	v->ftl_set_rectangle.notify = ftl_set_rectangle;
+	wl_signal_add(&v->ftl->events.set_rectangle, &v->ftl_set_rectangle);
 
 	v->set_title.notify = view_set_title;
 	v->set_app_id.notify = view_set_app_id;
@@ -437,6 +448,8 @@ void toplevel_unmap(struct wz_view *v) {
 	wl_list_remove(&v->ftl_maximize.link);
 	wl_list_remove(&v->ftl_minimize.link);
 	wl_list_remove(&v->ftl_fullscreen.link);
+	wl_list_remove(&v->ftl_set_rectangle.link);
+	v->icon_box = (struct wlr_box){ 0 };
 	wl_list_remove(&v->set_title.link);
 	wl_list_remove(&v->set_app_id.link);
 	wlr_foreign_toplevel_handle_v1_destroy(v->ftl);

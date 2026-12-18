@@ -25,6 +25,7 @@
 #include "wompiz.h"
 
 void input_notify_activity(struct wz_server *s) {
+	clock_gettime(CLOCK_MONOTONIC, &s->last_input);
 	if (s->idle_notifier) {
 		wlr_idle_notifier_v1_notify_activity(s->idle_notifier, s->seat);
 	}
@@ -68,6 +69,7 @@ static void keyboard_handle_modifiers(struct wl_listener *listener, void *data) 
 	struct wz_keyboard *kb = wl_container_of(listener, kb, modifiers);
 	wlr_seat_set_keyboard(kb->server->seat, kb->wlr_keyboard);
 	wlr_seat_keyboard_notify_modifiers(kb->server->seat, &kb->wlr_keyboard->modifiers);
+	effects_modifiers(kb->server, wlr_keyboard_get_modifiers(kb->wlr_keyboard));
 }
 
 static void keyboard_handle_key(struct wl_listener *listener, void *data) {

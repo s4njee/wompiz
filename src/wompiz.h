@@ -83,7 +83,10 @@ struct wz_view {
 	struct wlr_foreign_toplevel_handle_v1 *ftl;
 	struct wlr_ext_foreign_toplevel_handle_v1 *ext_ftl;
 	struct wl_listener ftl_activate, ftl_close, ftl_maximize, ftl_minimize;
-	struct wl_listener ftl_fullscreen;
+	struct wl_listener ftl_fullscreen, ftl_set_rectangle;
+	/* where a taskbar shows the window (for minimize animations), in
+	 * layout coordinates; empty if none said */
+	struct wlr_box icon_box;
 	struct wl_listener set_title, set_app_id; /* X11: set_class */
 	struct wlr_xdg_toplevel_decoration_v1 *decoration;
 	struct wlr_texture *deco_tex; /* rendered title bar */
@@ -165,6 +168,10 @@ struct wz_output {
 	float face_key[4]; /* what the painting effect showed last frame */
 	struct timespec face_moved; /* ... when that last changed */
 	float face_res; /* share of full size the faces were drawn at */
+	int face_flags; /* WZ_FACES_*, from the painting effect */
+	/* post-processing targets (effects with a `post` hook) */
+	GLuint post_fbo[2], post_tex[2];
+	int post_w, post_h;
 	/* GPU timer queries (GL_EXT_disjoint_timer_query), a few frames deep */
 	GLuint gpu_query[4][2];
 	uint8_t gpu_query_used[4]; /* 0 unused, 1 compose only, 2 faces too */
@@ -316,6 +323,7 @@ struct wz_server {
 	struct wz_effect *grab_effect; /* has the pointer (CUR_EFFECT) */
 	struct wz_effect *overview; /* the open overview (expo, scale), if any */
 	struct timespec last_tick;
+	struct timespec last_input; /* the last key, click or motion */
 	bool animating;
 	struct wz_config cfg;
 	const char *config_arg; /* -c FILE, if given */
@@ -406,6 +414,8 @@ void view_close(struct wz_view *view);
 void view_toggle_maximize(struct wz_view *view);
 void view_set_fullscreen(struct wz_view *view, bool fullscreen);
 void view_set_minimized(struct wz_view *view, bool minimized);
+const char *view_title(struct wz_view *v); /* never NULL */
+const char *view_app_id(struct wz_view *v);
 void view_activate(struct wz_view *view);
 struct wlr_box view_geo(struct wz_view *view);
 void view_clamp(struct wz_view *view);
@@ -490,6 +500,8 @@ void wallpaper_load(struct wz_server *server);
 void wallpaper_finish(struct wz_server *server);
 #define WALL_SPACE MAX_WS /* the palette behind the cube and expo */
 /* Workspace ws's wallpaper (image or aurora) over the layout rect. */
+/* an image file as a texture (gdk-pixbuf), or NULL (logged) */
+struct wlr_texture *wallpaper_load_image(struct wz_server *s, const char *path);
 void wallpaper_draw(struct wz_server *server, const mat4 mvp, int ws, double x,
 	double y, double w, double h, float alpha);
 /* The aurora of palette pal on a 3D quad (the cube's caps). */
@@ -528,6 +540,40 @@ struct wlr_box view_frame_box(struct wz_view *view);
 /* Draws workspace ws of output o with projection proj (into a face, or
  * live: as it shows on screen). */
 void render_workspace(struct wz_output *o, int ws, const mat4 proj, bool live);
+/* Text drawn with Pango into a texture (text.c): fg on a rounded bg (NULL
+ * for none), pad pixels around it, ellipsized past max_width (0: no
+ * limit); *w, *h get its size in layout pixels. Not inside a render pass. */
+struct wlr_texture *text_texture(struct wz_server *s, const char *text, const char *font,
+	float scale, const float fg[4], const float bg[4], int pad, int max_width, int *w,
+	int *h);
+
+/* A window's last frame, title bar and shape (snapshot.c), for close and
+ * minimize animations. */
+#define SNAP_GRID 13
+struct wz_snapshot {
+	struct wlr_buffer *buffer;
+	int ws;
+	double x, y; /* surface origin */
+	int w, h; /* surface size */
+	float opacity;
+	struct wlr_box frame; /* window-local frame (title bar included) */
+	void *shape; /* float[SNAP_GRID][SNAP_GRID][2], NULL: rigid */
+	struct wlr_texture *deco_tex; /* the title bar, if it had one */
+	struct wlr_box deco_box; /* where, relative to x, y */
+};
+struct wz_snapshot *snapshot_take(struct wz_server *s, struct wz_view *v);
+void snapshot_free(struct wz_snapshot *sn);
+struct wlr_texture *snapshot_texture(struct wz_snapshot *sn);
+struct wz_deform snapshot_deform(struct wz_snapshot *sn); /* its own shape */
+/* d: NULL for its own shape */
+void snapshot_draw(struct wz_snapshot *sn, const mat4 mvp, const struct wz_deform *d,
+	float alpha, float dim);
+
+/* windows: false draws the workspace without them (3D windows) */
+void render_workspace_ex(struct wz_output *o, int ws, const mat4 proj, bool live,
+	bool windows);
+/* one window with its paint state, through proj (may be 3D) */
+void render_window(const struct wz_paint_ctx *pc, struct wz_view *v, const mat4 proj);
 /* Layout point -> where on window v (layout coordinates of the unpainted
  * window) it shows; false if v isn't drawn there. */
 bool view_unpaint(struct wz_server *server, struct wz_view *view, double lx, double ly,
