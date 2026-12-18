@@ -8,6 +8,7 @@ A wlroots compositor that draws every frame itself with OpenGL ES, so it can do 
 classic Compiz effects: wobbly windows, the desktop cube, expo, magic lamp, burning
 windows and more. Each effect can be switched on and off.
 
+[![CI](https://github.com/s4njee/wompiz/actions/workflows/ci.yml/badge.svg)](https://github.com/s4njee/wompiz/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![Version](https://img.shields.io/badge/version-0.1.0-informational)
 ![Status](https://img.shields.io/badge/status-pre--release-orange)
