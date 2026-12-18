@@ -141,25 +141,41 @@ for a full day, with bar, launcher, lock screen, screenshots, screen
 sharing, a game and an X11 app, without dropping back to KDE.
 **Still to do:** that day itself, on real hardware.
 
-## Phase 2: configuration and decorations
+## Phase 2: configuration and decorations ✅
 
-- [x] Config file (INI, `~/.config/wompiz/config`), started in Phase 1:
-      general, wobbly, outputs, keyboard, touchpad, mouse, autostart.
-- [ ] Config sections for keybindings and per-effect settings.
-- [ ] Live reload on file change (inotify) or `wompizctl reload`.
-- [ ] Remappable keybindings: parse `Super+Shift+E = quit` style lines
-      into an action table, replacing the hard-coded switch.
-- [ ] Number of workspaces from config (3–8 faces), with the cube
-      geometry generalized from a square prism to an N-gon prism.
-- [ ] Server-side decorations, drawn in GL by wompiz (like Compiz's
-      decorator): title bar, close/maximize/minimize buttons, rounded
-      corners and a focus colour. Title text comes from a cairo/pango
-      texture or a small font atlas, re-rendered when the title changes.
-- [ ] Image wallpapers (PNG/JPEG via stb_image or cairo) as an
-      alternative to the procedural aurora, per workspace.
+- [x] Config file (INI, `~/.config/wompiz/config`): general, effects,
+      wobbly, decorations, wallpaper, keys, outputs, keyboard, touchpad,
+      mouse, autostart. [config.example](config.example) lists every key.
+- [x] Live reload: saving the file (inotify on its folder, so editors that
+      replace the file work), `wompizctl reload`, or Super+Shift+R.
+      Re-applies outputs whose section changed, keyboards, libinput
+      settings, keys, workspaces, effects, decorations and wallpapers.
+      Autostart only runs at login.
+- [x] Remappable keybindings: `Super+Shift+E = quit` lines map to an action
+      table. Bindings match the unshifted key, so `Super+Shift+1` works on
+      any layout. VT switching, Ctrl+Alt+Backspace, Escape in overviews and
+      Super+Escape stay fixed.
+- [x] Number of workspaces from config (3–8): the cube is an N-sided prism
+      (apothem `(W/2)/tan(π/N)`), expo uses a 2-, 3- or 4-column grid, and
+      ext-workspace follows. Windows on removed workspaces move to the last
+      one.
+- [x] Server-side decorations drawn by wompiz: cairo/pango title bar with
+      minimize/maximize/close buttons, rounded top corners, focus colours,
+      1px border. They wobble with the window and fade with its ghost.
+      Offered via xdg-decoration and KDE server-decoration; X11 windows get
+      them unless they ask for none (Motif hints) or are splash/dock/menu
+      windows. Drag to move, double-click to maximize, edges and corners
+      resize.
+- [x] Image wallpapers via gdk-pixbuf (PNG, JPEG, …), per workspace or for
+      all, in fill/fit/stretch/center mode.
+- [x] Per-effect switches: wobbly, cube, cube reflection, open/close
+      animations, shadows.
 
 **Done when:** every setting in the README env-var table, plus keys and
-outputs, comes from the config file and reloads without restarting.
+outputs, comes from the config file and reloads without restarting. ✅
+Not covered by automated tests: GTK 3 apps through KDE server-decoration,
+and how the title bars look on HiDPI outputs (rendered at the highest
+output scale).
 
 ## Phase 3: performance
 

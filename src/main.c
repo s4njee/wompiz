@@ -33,6 +33,7 @@
 #include <wlr/types/wlr_buffer.h>
 #include <wlr/types/wlr_session_lock_v1.h>
 #include <wlr/util/log.h>
+#include <wlr/xcursor.h>
 #include "wompiz.h"
 
 /* ---------------------------------------------------------------- helpers */
@@ -199,12 +200,28 @@ void spawn(const char *cmd) {
 	}
 }
 
-/* The geometry (visible window box, without CSD shadows) in layout coords. */
+/* The window's frame in layout coords: its visible box (without CSD
+ * shadows) plus the server-side title bar and border, if it has them. */
 struct wlr_box view_geo(struct wz_view *v) {
 	struct wlr_box g = view_local_geo(v);
-	g.x += v->x;
-	g.y += v->y;
+	struct wz_deco_ext e = view_deco_ext(v);
+	g.x += v->x - e.left;
+	g.y += v->y - e.top;
+	g.width += e.left + e.right;
+	g.height += e.top + e.bottom;
 	return g;
+}
+
+/* Puts the window's frame at f: moves it there and asks the client for
+ * the content size that fills it. Set maximized/fullscreen first, they
+ * change the decoration. */
+static void view_set_frame(struct wz_view *v, struct wlr_box f) {
+	struct wz_deco_ext e = view_deco_ext(v);
+	struct wlr_box local = view_local_geo(v);
+	v->x = f.x + e.left - local.x;
+	v->y = f.y + e.top - local.y;
+	int w = f.width - e.left - e.right, h = f.height - e.top - e.bottom;
+	view_configure(v, w > 1 ? w : 1, h > 1 ? h : 1);
 }
 
 /* Mapped, not minimized, and on workspace ws. */
@@ -328,6 +345,8 @@ static void view_unproject(struct wz_view *v, double lx, double ly, double *ox,
 
 static struct wz_view *view_at(struct wz_server *s, double lx, double ly,
 		struct wlr_surface **surface, double *sx, double *sy) {
+	s->hit_part = DECO_NONE;
+	s->hit_edges = 0;
 	struct wz_view *v;
 	wl_list_for_each(v, &s->views, link) {
 		if (!view_visible(v, s->ws)) {
@@ -338,6 +357,13 @@ static struct wz_view *view_at(struct wz_server *s, double lx, double ly,
 		*surface = view_surface_at(v, ux - v->x, uy - v->y, sx, sy);
 		if (*surface) {
 			return v;
+		}
+		uint32_t edges;
+		enum wz_deco_part part = deco_part_at(v, ux, uy, &edges);
+		if (part != DECO_NONE) {
+			s->hit_part = part;
+			s->hit_edges = edges;
+			return v; /* on its decoration: no surface */
 		}
 	}
 	return NULL;
@@ -390,13 +416,19 @@ static bool overview_active(struct wz_server *s) {
 	return s->expo_target > 0 || s->scale_target > 0;
 }
 
+/* Degrees the cube turns per workspace. */
+double ws_step(struct wz_server *s) {
+	return 360.0 / s->num_ws;
+}
+
 /* Snaps the cube to the nearest face after a drag or swipe. */
 void cube_drag_end(struct wz_server *s) {
 	s->cube_held = false;
-	double snapped = round(s->cube_angle_target / 90.0) * 90.0;
+	double step = ws_step(s);
+	double snapped = round(s->cube_angle_target / step) * step;
 	s->cube_angle_target = snapped;
 	s->cube_pitch_target = 0;
-	s->ws = ((int)lround(snapped / 90.0) % NUM_WS + NUM_WS) % NUM_WS;
+	s->ws = ((int)lround(snapped / step) % s->num_ws + s->num_ws) % s->num_ws;
 	s->cursor_mode = CUR_PASSTHROUGH;
 	focus_top(s);
 	server_damage(s);
@@ -418,9 +450,39 @@ void cancel_modes(struct wz_server *s) {
 	}
 	s->grabbed = NULL;
 	s->cursor_mode = CUR_PASSTHROUGH;
+	s->unmaximize_pending = false;
 	s->gesture = 0;
 	s->expo_target = s->scale_target = 0;
 	s->zoom_target = 1;
+	server_damage(s);
+}
+
+/* Changes the number of workspaces (config reload). Windows on workspaces
+ * that go away move to the last one that stays. */
+void workspaces_set_count(struct wz_server *s, int n) {
+	if (n == s->num_ws) {
+		return;
+	}
+	cancel_modes(s);
+	s->num_ws = n;
+	struct wz_view *v;
+	wl_list_for_each(v, &s->views, link) {
+		v->ws = v->ws < n ? v->ws : n - 1;
+	}
+	struct wz_ghost *g;
+	wl_list_for_each(g, &s->ghosts, link) {
+		g->ws = g->ws < n ? g->ws : n - 1;
+	}
+	struct wz_unmanaged *u;
+	wl_list_for_each(u, &s->unmanaged, link) {
+		u->ws = u->ws < n ? u->ws : n - 1;
+	}
+	s->ws = s->ws < n ? s->ws : n - 1;
+	s->cube_angle = s->cube_angle_target = s->ws * ws_step(s);
+	s->cube_zoom = 0;
+	s->expo_hover = -1;
+	session_workspaces_changed(s);
+	focus_top(s);
 	server_damage(s);
 }
 
@@ -450,7 +512,8 @@ void wz_scale_toggle(struct wz_server *s) {
 }
 
 void workspace_switch(struct wz_server *s, int ws, struct wz_view *carry) {
-	ws = ((ws % NUM_WS) + NUM_WS) % NUM_WS;
+	int n = s->num_ws;
+	ws = ((ws % n) + n) % n;
 	if (carry) {
 		carry->ws = ws;
 	}
@@ -459,12 +522,15 @@ void workspace_switch(struct wz_server *s, int ws, struct wz_view *carry) {
 	}
 	/* rotate the cube the short way round */
 	int delta = ws - s->ws;
-	if (delta > NUM_WS / 2) {
-		delta -= NUM_WS;
-	} else if (delta < -NUM_WS / 2) {
-		delta += NUM_WS;
+	if (delta > n / 2) {
+		delta -= n;
+	} else if (delta < -n / 2) {
+		delta += n;
 	}
-	s->cube_angle_target += delta * 90.0;
+	s->cube_angle_target += delta * ws_step(s);
+	if (!s->cfg.fx.cube) {
+		s->cube_angle = s->cube_angle_target; /* switch without the animation */
+	}
 	s->ws = ws;
 	s->scale_target = 0;
 	if (carry) {
@@ -478,7 +544,7 @@ void workspace_switch(struct wz_server *s, int ws, struct wz_view *carry) {
 static void workspace_jump(struct wz_server *s, int ws) {
 	/* change workspace without the cube (used by expo) */
 	s->ws = ws;
-	s->cube_angle = s->cube_angle_target = ws * 90.0;
+	s->cube_angle = s->cube_angle_target = ws * ws_step(s);
 	focus_top(s);
 	server_damage(s);
 }
@@ -490,18 +556,17 @@ void view_toggle_maximize(struct wz_view *v) {
 		return;
 	}
 	struct wlr_box geo = view_geo(v);
-	wobbly_start(&v->wob, v->x, v->y, view_width(v), view_height(v));
+	if (v->server->cfg.fx.wobbly) {
+		wobbly_start(&v->wob, v->x, v->y, view_width(v), view_height(v));
+	}
 	if (v->maximized) {
-		v->x = v->saved.x - view_local_geo(v).x;
-		v->y = v->saved.y - view_local_geo(v).y;
-		view_configure(v, v->saved.width, v->saved.height);
+		v->maximized = false;
+		view_set_frame(v, v->saved);
 	} else {
 		v->saved = geo;
-		v->x = o->usable.x - view_local_geo(v).x;
-		v->y = o->usable.y - view_local_geo(v).y;
-		view_configure(v, o->usable.width, o->usable.height);
+		v->maximized = true;
+		view_set_frame(v, o->usable);
 	}
-	v->maximized = !v->maximized;
 	view_set_maximized_state(v, v->maximized);
 	toplevel_update_state(v);
 	server_damage(v->server);
@@ -520,19 +585,12 @@ void view_set_fullscreen(struct wz_view *v, bool fs) {
 		if (!v->maximized) {
 			v->saved = view_geo(v);
 		}
-		v->x = o->box.x - view_local_geo(v).x;
-		v->y = o->box.y - view_local_geo(v).y;
-		view_configure(v, o->box.width, o->box.height);
-	} else if (v->maximized) {
-		v->x = o->usable.x - view_local_geo(v).x;
-		v->y = o->usable.y - view_local_geo(v).y;
-		view_configure(v, o->usable.width, o->usable.height);
+		v->fullscreen = true;
+		view_set_frame(v, o->box);
 	} else {
-		v->x = v->saved.x - view_local_geo(v).x;
-		v->y = v->saved.y - view_local_geo(v).y;
-		view_configure(v, v->saved.width, v->saved.height);
+		v->fullscreen = false;
+		view_set_frame(v, v->maximized ? o->usable : v->saved);
 	}
-	v->fullscreen = fs;
 	view_set_fullscreen_state(v, fs);
 	toplevel_update_state(v);
 	server_damage(v->server);
@@ -554,6 +612,16 @@ static void make_ghost(struct wz_view *v, bool keep_snapshot) {
 	g->opacity = v->opacity;
 	g->wob = v->wob;
 	g->wob.grabbed = -1;
+	struct wz_deco_ext e = view_deco_ext(v);
+	if (e.top && v->deco_tex) {
+		struct wlr_box geo = view_local_geo(v);
+		g->deco_box = (struct wlr_box){ geo.x - e.left, geo.y - e.top,
+			geo.width + e.left + e.right, e.top };
+		g->deco_tex = deco_take_texture(v);
+	}
+	if (!v->server->cfg.fx.open_close) {
+		g->t = 1; /* no animation: gone on the next frame */
+	}
 	wl_list_insert(&v->server->ghosts, &g->link);
 	if (!keep_snapshot) {
 		v->snapshot = NULL;
@@ -645,11 +713,11 @@ void view_clamp(struct wz_view *v) {
 	}
 }
 
-/* Puts the window's visible box at (x, y). */
+/* Puts the window's frame at (x, y). */
 void view_move(struct wz_view *v, double x, double y) {
-	struct wlr_box local = view_local_geo(v);
-	v->x = x - local.x;
-	v->y = y - local.y;
+	struct wlr_box g = view_geo(v);
+	v->x += x - g.x;
+	v->y += y - g.y;
 	view_sync_position(v);
 	server_damage(v->server);
 }
@@ -683,15 +751,10 @@ void view_evacuate(struct wz_view *v, struct wz_output *dest, double dx, double 
 	v->y += dy;
 	v->saved.x += dx;
 	v->saved.y += dy;
-	struct wlr_box local = view_local_geo(v);
 	if (v->fullscreen) {
-		v->x = dest->box.x - local.x;
-		v->y = dest->box.y - local.y;
-		view_configure(v, dest->box.width, dest->box.height);
+		view_set_frame(v, dest->box);
 	} else if (v->maximized) {
-		v->x = dest->usable.x - local.x;
-		v->y = dest->usable.y - local.y;
-		view_configure(v, dest->usable.width, dest->usable.height);
+		view_set_frame(v, dest->usable);
 	} else {
 		view_clamp(v);
 	}
@@ -713,34 +776,14 @@ static void cycle_windows(struct wz_server *s) {
 	}
 }
 
-bool wz_keybinding(struct wz_server *s, xkb_keysym_t sym, uint32_t mods) {
-	bool logo = mods & WLR_MODIFIER_LOGO, shift = mods & WLR_MODIFIER_SHIFT;
+/* Keys that are not configurable: VT switching (works even on the lock
+ * screen), Escape to leave an overview, and Ctrl+Alt+Backspace to quit. */
+bool wz_fixed_key(struct wz_server *s, xkb_keysym_t sym, uint32_t mods) {
 	bool ctrl = mods & WLR_MODIFIER_CTRL, alt = mods & WLR_MODIFIER_ALT;
-
 	if (sym >= XKB_KEY_XF86Switch_VT_1 && sym <= XKB_KEY_XF86Switch_VT_12) {
 		if (s->session) {
 			wlr_session_change_vt(s->session, sym - XKB_KEY_XF86Switch_VT_1 + 1);
 		}
-		return true;
-	}
-	if (sym == XKB_KEY_Escape && overview_active(s)) {
-		s->expo_target = s->scale_target = 0;
-		server_damage(s);
-		return true;
-	}
-	if (ctrl && alt && (sym == XKB_KEY_Left || sym == XKB_KEY_Right)) {
-		int d = sym == XKB_KEY_Left ? -1 : 1;
-		struct wz_view *carry = shift ? focused_view(s) : NULL;
-		s->cube_angle_target += d * 90.0; /* always rotate, even wrapping */
-		s->ws = ((s->ws + d) % NUM_WS + NUM_WS) % NUM_WS;
-		if (carry) {
-			carry->ws = s->ws;
-			view_focus(carry);
-		} else {
-			focus_top(s);
-		}
-		s->scale_target = 0;
-		server_damage(s);
 		return true;
 	}
 	if (ctrl && alt && sym == XKB_KEY_BackSpace) {
@@ -750,75 +793,120 @@ bool wz_keybinding(struct wz_server *s, xkb_keysym_t sym, uint32_t mods) {
 	if (s->locked) {
 		return false;
 	}
-	if (alt && !logo && sym == XKB_KEY_Tab) {
-		cycle_windows(s);
+	if (sym == XKB_KEY_Escape && overview_active(s)) {
+		s->expo_target = s->scale_target = 0;
+		server_damage(s);
 		return true;
-	}
-	if (!logo) {
-		return false;
-	}
-	struct wz_view *f = focused_view(s);
-	switch (sym) {
-	case XKB_KEY_Return:
-		spawn(s->cfg.terminal);
-		return true;
-	case XKB_KEY_d:
-		spawn(s->cfg.launcher);
-		return true;
-	case XKB_KEY_q:
-		if (f) {
-			view_close(f);
-		}
-		return true;
-	case XKB_KEY_Up:
-		if (f) {
-			view_toggle_maximize(f);
-		}
-		return true;
-	case XKB_KEY_f:
-		if (f) {
-			view_set_fullscreen(f, !f->fullscreen);
-		}
-		return true;
-	case XKB_KEY_h:
-		if (f) {
-			view_set_minimized(f, true);
-		}
-		return true;
-	case XKB_KEY_e:
-		wz_expo_toggle(s);
-		return true;
-	case XKB_KEY_Tab:
-	case XKB_KEY_w:
-		wz_scale_toggle(s);
-		return true;
-	case XKB_KEY_E:
-		if (shift) {
-			wl_display_terminate(s->display);
-		}
-		return true;
-	case XKB_KEY_Left:
-	case XKB_KEY_Right:
-		workspace_switch(s, s->ws + (sym == XKB_KEY_Left ? -1 : 1), shift ? f : NULL);
-		return true;
-	default:
-		break;
-	}
-	/* Super+1..4, Super+Shift+1..4 (keysyms differ with shift, so use the
-	 * keysym's position on the number row) */
-	const xkb_keysym_t num[] = { XKB_KEY_1, XKB_KEY_2, XKB_KEY_3, XKB_KEY_4 };
-	const xkb_keysym_t shifted[] = { XKB_KEY_exclam, XKB_KEY_at,
-		XKB_KEY_numbersign, XKB_KEY_dollar };
-	for (int i = 0; i < NUM_WS && i < 4; i++) {
-		if (sym == num[i] || sym == shifted[i]) {
-			workspace_switch(s, i, shift ? f : NULL);
-			return true;
-		}
 	}
 	return false;
 }
 
+/* Goes one face left or right, always turning the cube that way (even
+ * across the wrap-around), optionally carrying the focused window. */
+void workspace_rotate(struct wz_server *s, int d, bool carry_focused) {
+	struct wz_view *carry = carry_focused ? focused_view(s) : NULL;
+	int n = s->num_ws;
+	s->cube_angle_target += d * ws_step(s);
+	if (!s->cfg.fx.cube) {
+		s->cube_angle = s->cube_angle_target;
+	}
+	s->ws = ((s->ws + d) % n + n) % n;
+	if (carry) {
+		carry->ws = s->ws;
+		view_focus(carry);
+	} else {
+		focus_top(s);
+	}
+	s->scale_target = 0;
+	server_damage(s);
+}
+
+/* Runs what a key binding (or the control socket) asks for. */
+void wz_run_action(struct wz_server *s, const struct wz_binding *b) {
+	struct wz_view *f = focused_view(s);
+	switch (b->action) {
+	case ACT_NONE:
+		break;
+	case ACT_EXEC:
+		spawn(b->cmd);
+		break;
+	case ACT_TERMINAL:
+		spawn(s->cfg.terminal);
+		break;
+	case ACT_LAUNCHER:
+		spawn(s->cfg.launcher);
+		break;
+	case ACT_CLOSE:
+		if (f) {
+			view_close(f);
+		}
+		break;
+	case ACT_MAXIMIZE:
+		if (f) {
+			view_toggle_maximize(f);
+		}
+		break;
+	case ACT_FULLSCREEN:
+		if (f) {
+			view_set_fullscreen(f, !f->fullscreen);
+		}
+		break;
+	case ACT_MINIMIZE:
+		if (f) {
+			view_set_minimized(f, true);
+		}
+		break;
+	case ACT_EXPO:
+		wz_expo_toggle(s);
+		break;
+	case ACT_SCALE:
+		wz_scale_toggle(s);
+		break;
+	case ACT_CYCLE:
+		cycle_windows(s);
+		break;
+	case ACT_WORKSPACE:
+	case ACT_MOVE_TO_WORKSPACE: {
+		bool carry = b->action == ACT_MOVE_TO_WORKSPACE;
+		if (b->arg == WS_PREV || b->arg == WS_NEXT) {
+			workspace_rotate(s, b->arg == WS_PREV ? -1 : 1, carry);
+		} else if (b->arg >= 0 && b->arg < s->num_ws) {
+			workspace_switch(s, b->arg, carry ? f : NULL);
+		}
+		break;
+	}
+	case ACT_ZOOM_IN:
+	case ACT_ZOOM_OUT:
+		s->zoom_target = clampd(s->zoom_target *
+			(b->action == ACT_ZOOM_IN ? 1.25 : 0.8), 1, 16);
+		if (s->zoom_target < 1.05) {
+			s->zoom_target = 1;
+		}
+		server_damage(s);
+		break;
+	case ACT_RELOAD:
+		config_reload(s);
+		break;
+	case ACT_QUIT:
+		wl_display_terminate(s->display);
+		break;
+	}
+}
+
 /* ---------------------------------------------------------------- pointer */
+
+/* Grabs the window for moving at the cursor's spot on it. */
+static void move_grab(struct wz_server *s, struct wz_view *v) {
+	s->grab_x = s->cursor->x - v->x;
+	s->grab_y = s->cursor->y - v->y;
+	if (s->cfg.fx.wobbly) {
+		wobbly_grab(&v->wob, v->x, v->y, view_width(v), view_height(v),
+			s->cursor->x, s->cursor->y);
+	}
+	/* keep the pinned point where it is relative to the cursor */
+	s->drag_start_x = v->wob.pin_x - s->cursor->x;
+	s->drag_start_y = v->wob.pin_y - s->cursor->y;
+}
 
 static void begin_interactive(struct wz_view *v, enum wz_cursor_mode mode,
 		uint32_t edges) {
@@ -832,20 +920,14 @@ static void begin_interactive(struct wz_view *v, enum wz_cursor_mode mode,
 	wlr_seat_pointer_clear_focus(s->seat);
 	if (mode == CUR_MOVE) {
 		if (v->maximized) {
-			/* un-maximize under the pointer, keeping the relative grab spot */
-			struct wlr_box g = view_geo(v);
-			double fx = (s->cursor->x - g.x) / g.width;
-			view_toggle_maximize(v);
-			v->x = s->cursor->x - fx * v->saved.width - view_local_geo(v).x;
-			v->y = s->cursor->y - (s->cursor->y - g.y) - view_local_geo(v).y;
+			/* un-maximize once the pointer really moves (a click or a
+			 * double-click on the title bar must not) */
+			s->unmaximize_pending = true;
+			s->press_x = s->cursor->x;
+			s->press_y = s->cursor->y;
+		} else {
+			move_grab(s, v);
 		}
-		s->grab_x = s->cursor->x - v->x;
-		s->grab_y = s->cursor->y - v->y;
-		wobbly_grab(&v->wob, v->x, v->y, view_width(v), view_height(v),
-			s->cursor->x, s->cursor->y);
-		/* keep the pinned point where it is relative to the cursor */
-		s->drag_start_x = v->wob.pin_x - s->cursor->x;
-		s->drag_start_y = v->wob.pin_y - s->cursor->y;
 	} else {
 		struct wlr_box g = view_geo(v);
 		double bx = g.x + ((edges & WLR_EDGE_RIGHT) ? g.width : 0);
@@ -863,6 +945,7 @@ static void begin_interactive(struct wz_view *v, enum wz_cursor_mode mode,
 }
 
 static void end_interactive(struct wz_server *s) {
+	s->unmaximize_pending = false;
 	if (s->grabbed && s->cursor_mode == CUR_MOVE) {
 		wobbly_release(&s->grabbed->wob);
 		view_clamp(s->grabbed);
@@ -890,9 +973,88 @@ static void process_resize(struct wz_server *s) {
 	} else if (s->resize_edges & WLR_EDGE_RIGHT) {
 		r = fmax(bx, l + 1);
 	}
-	v->x = l - view_local_geo(v).x;
-	v->y = t - view_local_geo(v).y;
-	view_configure(v, r - l, b - t);
+	view_set_frame(v, (struct wlr_box){ l, t, r - l, b - t });
+}
+
+/* The pointer is over a window's decoration (or nothing, v = NULL): show
+ * the right cursor and light up the button under it. */
+static void deco_hover(struct wz_server *s, struct wz_view *v, enum wz_deco_part part,
+		uint32_t edges) {
+	if (v) {
+		wlr_cursor_set_xcursor(s->cursor, s->cursor_mgr, part == DECO_EDGE ?
+			wlr_xcursor_get_resize_name(edges) : "default");
+	}
+	bool button = part == DECO_CLOSE || part == DECO_MAXIMIZE || part == DECO_MINIMIZE;
+	struct wz_view *hv = button ? v : NULL;
+	enum wz_deco_part hp = button ? part : DECO_NONE;
+	if (s->deco_hover != hv || s->deco_hover_part != hp) {
+		s->deco_hover = hv;
+		s->deco_hover_part = hp;
+		server_damage(s);
+	}
+}
+
+/* A press on a decoration: drag the title bar to move (double-click to
+ * maximize), drag an edge to resize, or press a button (it acts on
+ * release, if the pointer is still on it). */
+static void deco_press(struct wz_server *s, struct wz_view *v, uint32_t button,
+		uint32_t time) {
+	enum wz_deco_part part = s->hit_part;
+	if (button != BTN_LEFT) {
+		return;
+	}
+	switch (part) {
+	case DECO_TITLE:
+		if (s->last_title_view == v && time - s->last_title_click < 400) {
+			s->last_title_view = NULL;
+			view_toggle_maximize(v);
+			return;
+		}
+		s->last_title_view = v;
+		s->last_title_click = time;
+		begin_interactive(v, CUR_MOVE, 0);
+		return;
+	case DECO_EDGE:
+		begin_interactive(v, CUR_RESIZE, s->hit_edges);
+		return;
+	case DECO_CLOSE:
+	case DECO_MAXIMIZE:
+	case DECO_MINIMIZE:
+		s->deco_pressed = v;
+		s->deco_pressed_part = part;
+		server_damage(s);
+		return;
+	case DECO_NONE:
+		return;
+	}
+}
+
+static void deco_release(struct wz_server *s) {
+	struct wz_view *v = s->deco_pressed;
+	enum wz_deco_part part = s->deco_pressed_part;
+	s->deco_pressed = NULL;
+	server_damage(s);
+	double sx, sy;
+	struct wz_view *hv;
+	struct wz_layer *l;
+	struct wlr_surface *surface = surface_at(s, s->cursor->x, s->cursor->y, &sx, &sy,
+		&hv, &l);
+	if (hv != v || surface || s->hit_part != part) {
+		return; /* moved off the button: cancelled */
+	}
+	switch (part) {
+	case DECO_CLOSE:
+		view_close(v);
+		break;
+	case DECO_MAXIMIZE:
+		view_toggle_maximize(v);
+		break;
+	case DECO_MINIMIZE:
+		view_set_minimized(v, true);
+		break;
+	default:
+		break;
+	}
 }
 
 void process_motion(struct wz_server *s, uint32_t time) {
@@ -900,6 +1062,18 @@ void process_motion(struct wz_server *s, uint32_t time) {
 	switch (s->cursor_mode) {
 	case CUR_MOVE: {
 		struct wz_view *v = s->grabbed;
+		if (s->unmaximize_pending) {
+			if (hypot(cx - s->press_x, cy - s->press_y) < 8) {
+				return;
+			}
+			/* un-maximize under the pointer, keeping the relative grab spot */
+			s->unmaximize_pending = false;
+			struct wlr_box g = view_geo(v);
+			double fx = (s->press_x - g.x) / g.width;
+			view_toggle_maximize(v);
+			view_move(v, cx - fx * v->saved.width, g.y);
+			move_grab(s, v);
+		}
 		v->x = cx - s->grab_x;
 		v->y = cy - s->grab_y;
 		wobbly_set_pin(&v->wob, cx + s->drag_start_x, cy + s->drag_start_y);
@@ -973,6 +1147,13 @@ void process_motion(struct wz_server *s, uint32_t time) {
 	struct wz_view *v;
 	struct wz_layer *l;
 	struct wlr_surface *surface = surface_at(s, cx, cy, &sx, &sy, &v, &l);
+	if (v && !surface) {
+		deco_hover(s, v, s->hit_part, s->hit_edges);
+		wlr_seat_pointer_clear_focus(s->seat);
+		input_pointer_focus_changed(s);
+		return;
+	}
+	deco_hover(s, NULL, DECO_NONE, 0);
 	if (!surface) {
 		wlr_cursor_set_xcursor(s->cursor, s->cursor_mgr, "default");
 		wlr_seat_pointer_clear_focus(s->seat);
@@ -1046,6 +1227,10 @@ static void cursor_button(struct wl_listener *listener, void *data) {
 	}
 
 	if (!pressed) {
+		if (s->deco_pressed && e->button == BTN_LEFT) {
+			deco_release(s);
+			return;
+		}
 		switch (s->cursor_mode) {
 		case CUR_CUBE_DRAG:
 			if (s->gesture) {
@@ -1128,7 +1313,7 @@ static void cursor_button(struct wl_listener *listener, void *data) {
 	double sx, sy;
 	struct wz_view *v;
 	struct wz_layer *l;
-	surface_at(s, cx, cy, &sx, &sy, &v, &l);
+	struct wlr_surface *hit = surface_at(s, cx, cy, &sx, &sy, &v, &l);
 	if (v) {
 		view_focus(v);
 		if (mods & WLR_MODIFIER_LOGO) {
@@ -1142,6 +1327,10 @@ static void cursor_button(struct wl_listener *listener, void *data) {
 				begin_interactive(v, CUR_RESIZE, edges);
 				return;
 			}
+		}
+		if (!hit) {
+			deco_press(s, v, e->button, e->time_msec);
+			return;
 		}
 	} else if (l && l->ls->current.keyboard_interactive) {
 		s->focused_layer = l;
@@ -1440,7 +1629,7 @@ static void place_new_view(struct wz_view *v) {
 	if (!o) {
 		return;
 	}
-	struct wlr_box geo = view_local_geo(v);
+	struct wlr_box geo = view_geo(v);
 	int w = geo.width, h = geo.height;
 	/* centre, with a cascade offset per window already on screen */
 	int n = 0;
@@ -1451,10 +1640,9 @@ static void place_new_view(struct wz_view *v) {
 		}
 	}
 	int off = (n % 6) * 32 - 80;
-	v->x = o->usable.x + (o->usable.width - w) / 2 - geo.x + (n ? off : 0);
-	v->y = o->usable.y + (o->usable.height - h) / 2 - geo.y + (n ? off : 0);
-	v->x = fmax(v->x, o->usable.x - geo.x);
-	v->y = fmax(v->y, o->usable.y - geo.y);
+	double x = o->usable.x + (o->usable.width - w) / 2 + (n ? off : 0);
+	double y = o->usable.y + (o->usable.height - h) / 2 + (n ? off : 0);
+	view_move(v, fmax(x, o->usable.x), fmax(y, o->usable.y));
 }
 
 static void view_map(struct wl_listener *listener, void *data) {
@@ -1491,6 +1679,9 @@ static void view_unmap(struct wl_listener *listener, void *data) {
 	}
 	if (s->scale_hover == v) {
 		s->scale_hover = NULL;
+	}
+	if (s->deco_hover == v || s->deco_pressed == v) {
+		s->deco_hover = s->deco_pressed = NULL;
 	}
 	v->mapped = false;
 	wl_list_remove(&v->link);
@@ -1535,12 +1726,12 @@ static void view_commit(struct wl_listener *listener, void *data) {
 	/* keep the opposite edge fixed while resizing from the top/left */
 	struct wz_server *s = v->server;
 	if (s->grabbed == v && s->cursor_mode == CUR_RESIZE) {
-		struct wlr_box g = view_local_geo(v);
+		struct wlr_box g = view_geo(v);
 		if (s->resize_edges & WLR_EDGE_LEFT) {
-			v->x = s->grab_box.x + s->grab_box.width - g.width - g.x;
+			v->x += s->grab_box.x + s->grab_box.width - (g.x + g.width);
 		}
 		if (s->resize_edges & WLR_EDGE_TOP) {
-			v->y = s->grab_box.y + s->grab_box.height - g.height - g.y;
+			v->y += s->grab_box.y + s->grab_box.height - (g.y + g.height);
 		}
 		/* X11 clients place their menus from what they think their
 		 * position is: keep it current while the left/top edge moves */
@@ -1573,6 +1764,7 @@ static void view_destroy(struct wl_listener *listener, void *data) {
 	if (v->snapshot) {
 		wlr_buffer_unlock(v->snapshot);
 	}
+	deco_view_destroy(v);
 	free(v);
 }
 
@@ -2063,7 +2255,6 @@ static void demo_warp(struct wz_server *s, double x, double y) {
 static int demo_tick(void *data) {
 	struct demo *d = data;
 	struct wz_server *s = d->s;
-	const uint32_t ca = WLR_MODIFIER_CTRL | WLR_MODIFIER_ALT;
 	d->t += 0.016;
 	switch (d->step) {
 	case 0: /* grab the top window */
@@ -2092,13 +2283,13 @@ static int demo_tick(void *data) {
 		break;
 	case 2:
 		if (d->t > 3.5) {
-			wz_keybinding(s, XKB_KEY_Right, ca);
+			workspace_rotate(s, 1, false);
 			d->step++;
 		}
 		break;
 	case 3:
 		if (d->t > 5.5) {
-			wz_keybinding(s, XKB_KEY_Left, ca);
+			workspace_rotate(s, -1, false);
 			d->step++;
 		}
 		break;
@@ -2206,6 +2397,8 @@ int main(int argc, char *argv[]) {
 
 	struct wz_server s = { 0 };
 	config_load(&s.cfg, config_path);
+	s.config_arg = config_path;
+	s.num_ws = s.cfg.workspaces;
 	s.zoom = s.zoom_target = 1;
 	s.expo_hover = -1;
 	s.display = wl_display_create();
@@ -2283,6 +2476,8 @@ int main(int argc, char *argv[]) {
 
 	input_init(&s);
 	session_init(&s);
+	deco_config_changed(&s);
+	wallpaper_load(&s);
 	output_init(&s);
 
 	/* X11 apps: Xwayland is started on demand when the first one connects */
@@ -2310,6 +2505,7 @@ int main(int argc, char *argv[]) {
 	setenv("WAYLAND_DISPLAY", socket, true);
 	setenv("XDG_CURRENT_DESKTOP", "wompiz", true);
 	ipc_init(&s, socket);
+	config_watch_init(&s);
 	clock_gettime(CLOCK_MONOTONIC, &s.last_tick);
 	wlr_cursor_set_xcursor(s.cursor, s.cursor_mgr, "default");
 	session_start(&s);
@@ -2324,6 +2520,7 @@ int main(int argc, char *argv[]) {
 	wl_display_run(s.display);
 
 	ipc_finish();
+	config_watch_finish(&s);
 	wl_display_destroy_clients(s.display);
 	/* wlroots asserts that nothing still listens to an object it destroys */
 	for (int i = 0; i < s.n_global_listeners; i++) {
@@ -2337,9 +2534,12 @@ int main(int argc, char *argv[]) {
 	}
 	wlr_xcursor_manager_destroy(s.cursor_mgr);
 	wlr_cursor_destroy(s.cursor);
+	deco_finish(&s);
+	wallpaper_finish(&s);
 	wlr_allocator_destroy(s.allocator);
 	wlr_renderer_destroy(s.renderer);
 	wlr_backend_destroy(s.backend);
 	wl_display_destroy(s.display);
+	config_free(&s.cfg);
 	return 0;
 }

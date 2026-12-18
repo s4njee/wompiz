@@ -296,6 +296,57 @@ static void server_new_output(struct wl_listener *listener, void *data) {
 	output_manager_schedule_update(s);
 }
 
+static bool output_cfg_equal(const struct wz_output_cfg *a,
+		const struct wz_output_cfg *b) {
+	if (!a || !b) {
+		return a == b;
+	}
+	return a->enabled == b->enabled && a->width == b->width &&
+		a->height == b->height && a->refresh == b->refresh && a->scale == b->scale &&
+		a->transform == b->transform && a->has_position == b->has_position &&
+		(!a->has_position || (a->x == b->x && a->y == b->y)) &&
+		a->adaptive_sync == b->adaptive_sync;
+}
+
+/* After a config reload: re-applies the settings of outputs whose section
+ * changed. Outputs whose section did not change keep what wlr-randr or
+ * kanshi did to them. */
+void output_config_changed(struct wz_server *s, struct wz_config *old) {
+	struct wz_output *o;
+	wl_list_for_each(o, &s->outputs, link) {
+		struct wlr_output *wo = o->wlr_output;
+		struct wz_output_cfg *oc = config_find_output(&s->cfg, wo->name);
+		if (output_cfg_equal(oc, config_find_output(old, wo->name))) {
+			continue;
+		}
+		struct wlr_output_state st;
+		wlr_output_state_init(&st);
+		bool enable = state_from_config(wo, oc, &st, true);
+		if (!wlr_output_commit_state(wo, &st) && enable) {
+			wlr_log(WLR_ERROR, "%s: new config rejected, keeping the old one",
+				wo->name);
+			wlr_output_state_finish(&st);
+			continue;
+		}
+		wlr_output_state_finish(&st);
+		if (!enable) {
+			if (in_layout(o)) {
+				take_offline(o);
+			}
+		} else if (oc && oc->has_position) {
+			wlr_output_layout_add(s->output_layout, wo, oc->x, oc->y);
+		} else if (!in_layout(o)) {
+			wlr_output_layout_add_auto(s->output_layout, wo);
+		}
+		update_output_boxes(s);
+		wlr_log(WLR_INFO, "output %s reconfigured: %dx%d scale %.2f transform %s",
+			wo->name, wo->width, wo->height, wo->scale,
+			output_transform_name(wo->transform));
+	}
+	output_manager_schedule_update(s);
+	server_damage(s);
+}
+
 /* ------------------------------------------------- output management */
 
 static void manager_update(void *data) {

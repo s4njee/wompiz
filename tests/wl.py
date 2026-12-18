@@ -340,6 +340,7 @@ class Window:
         self.toplevel = self.xdg.get_toplevel()
         self.toplevel.set_title(title)
         self.configured = False
+        self.destroyed = False
         self.xdg.on("configure", self._configure)
         self.decoration = None
         if decorations:
@@ -349,6 +350,8 @@ class Window:
         conn.wait_for(lambda: self.configured, what=f"{title} configure")
 
     def _configure(self, serial):
+        if self.destroyed:
+            return  # an event that crossed our destroy request
         self.xdg.ack_configure(serial)
         if not self.configured:
             self.surface.attach(shm_buffer(self.conn, self.shm, self.w, self.h,
@@ -358,6 +361,7 @@ class Window:
         self.configured = True
 
     def destroy(self):
+        self.destroyed = True
         if self.decoration:
             self.decoration.destroy()
         self.toplevel.destroy()

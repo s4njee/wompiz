@@ -22,6 +22,8 @@
  *   outputs                 "ok N" then: name x y w h scale transform enabled
  *   output-add W H          add a virtual output (headless backend only)
  *   output-remove NAME      unplug an output
+ *   reload                  re-read the config file
+ *   cube ANGLE|release      hold the cube zoomed out at ANGLE degrees
  *   idle                    replies once no animation is running
  *   quit                    exit the compositor
  */
@@ -117,7 +119,7 @@ static void list_windows(struct ipc_client *c) {
 	reply(c, "ok %d", n);
 	struct wz_view *focus = focused_view(s);
 	wl_list_for_each(v, &s->views, link) {
-		struct wlr_box g = view_local_geo(v);
+		struct wlr_box g = view_geo(v); /* the frame, decorations included */
 		char flags[8], *f = flags;
 		if (v == focus) {
 			*f++ = 'f';
@@ -135,7 +137,7 @@ static void list_windows(struct ipc_client *c) {
 			*f++ = '-';
 		}
 		*f = '\0';
-		reply(c, "%d %d %d %d %d %d %s %s", v->ws, (int)v->x + g.x, (int)v->y + g.y,
+		reply(c, "%d %d %d %d %d %d %s %s", v->ws, g.x, g.y,
 			g.width, g.height, v->mapped, flags, title_of(v));
 	}
 }
@@ -185,10 +187,20 @@ static void run_command(struct ipc_client *c, char *line) {
 	} else if (!strcmp(cmd, "workspace") && arg) {
 		workspace_switch(s, atoi(arg), NULL);
 	} else if (!strcmp(cmd, "rotate") && arg) {
-		const uint32_t ca = WLR_MODIFIER_CTRL | WLR_MODIFIER_ALT;
-		wz_keybinding(s, !strcmp(arg, "left") ? XKB_KEY_Left : XKB_KEY_Right, ca);
+		workspace_rotate(s, !strcmp(arg, "left") ? -1 : 1, false);
 	} else if (!strcmp(cmd, "zoom") && arg) {
 		s->zoom_target = clampd(atof(arg), 1, 16);
+	} else if (!strcmp(cmd, "cube") && arg) {
+		if (!strcmp(arg, "release")) {
+			cube_drag_end(s);
+		} else { /* hold the cube zoomed out at an angle (tests, screenshots) */
+			s->cube_held = true;
+			s->cube_angle = s->cube_angle_target = atof(arg);
+			s->cube_zoom = 1;
+			server_damage(s);
+		}
+	} else if (!strcmp(cmd, "reload")) {
+		config_reload(s);
 	} else if (!strcmp(cmd, "windows")) {
 		list_windows(c);
 		return;
@@ -197,8 +209,8 @@ static void run_command(struct ipc_client *c, char *line) {
 		return;
 	} else if (!strcmp(cmd, "state")) {
 		struct wz_view *f = focused_view(s);
-		reply(c, "ok ws=%d expo=%d scale=%d locked=%d lock_client=%d zoom=%.2f "
-			"cursor=%.0f,%.0f idle_inhibited=%d focus=%s", s->ws,
+		reply(c, "ok ws=%d workspaces=%d expo=%d scale=%d locked=%d lock_client=%d "
+			"zoom=%.2f cursor=%.0f,%.0f idle_inhibited=%d focus=%s", s->ws, s->num_ws,
 			s->expo_target > 0, s->scale_target > 0, s->locked, s->lock != NULL,
 			s->zoom_target, s->cursor->x, s->cursor->y, s->idle_inhibited,
 			f ? title_of(f) : "");

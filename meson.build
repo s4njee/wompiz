@@ -21,6 +21,8 @@ xcb_icccm = dependency('xcb-icccm')
 glesv2 = dependency('glesv2')
 pixman = dependency('pixman-1')
 libinput = dependency('libinput')
+pangocairo = dependency('pangocairo')
+gdk_pixbuf = dependency('gdk-pixbuf-2.0')
 math = cc.find_library('m')
 
 scanner = find_program('wayland-scanner')
@@ -40,10 +42,13 @@ endforeach
 
 wompiz = executable('wompiz',
   ['src/main.c', 'src/render.c', 'src/wobbly.c', 'src/ipc.c', 'src/config.c',
-   'src/output.c', 'src/input.c', 'src/session.c'] + proto_src,
+   'src/output.c', 'src/input.c', 'src/session.c', 'src/deco.c',
+   'src/wallpaper.c'] + proto_src,
   dependencies: [wlroots, wayland_server, xkbcommon, glesv2, pixman, xcb, xcb_icccm,
-    libinput, math],
+    libinput, pangocairo, gdk_pixbuf, math],
   install: true)
+
+executable('wompizctl', 'tools/wompizctl.c', install: true)
 
 install_data('wompiz.desktop',
   install_dir: get_option('datadir') / 'wayland-sessions')

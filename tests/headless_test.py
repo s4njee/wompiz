@@ -24,6 +24,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import zlib
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import wl  # noqa: E402
@@ -52,6 +53,35 @@ def check(cond, msg):
 
 def near(a, b, tol=2):
     return all(abs(x - y) <= tol for x, y in zip(a, b))
+
+
+def write_png(path, w, h, color):
+    """A solid-colour RGB PNG, standard library only."""
+    def chunk(kind, data):
+        return (struct.pack(">I", len(data)) + kind + data +
+                struct.pack(">I", zlib.crc32(kind + data) & 0xffffffff))
+    raw = b"".join(b"\0" + bytes(color) * w for _ in range(h))
+    with open(path, "wb") as f:
+        f.write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+                + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
+
+
+def hex_rgb(h):
+    return tuple(int(h[i:i + 2], 16) for i in (0, 2, 4))
+
+
+# decoration defaults (src/config.c) and button layout (src/deco.c)
+TITLE_H, BORDER = 30, 1
+ACTIVE = hex_rgb("2e3b4e")
+
+
+def deco_button(frame_x, frame_y, frame_w, idx):
+    """Centre of title bar button idx (0 close, 1 maximize, 2 minimize)."""
+    size = round(TITLE_H * 0.6)
+    margin = (TITLE_H - size) // 2
+    gap = round(size / 3)
+    return (frame_x + frame_w - margin - size / 2 - idx * (size + gap),
+            frame_y + TITLE_H / 2)
 
 
 class Screenshot:
@@ -300,6 +330,13 @@ class VInput:
         self.button(True)
         self.button(False)
 
+    def drag(self, x0, y0, x1, y1, btn=BTN_LEFT, steps=8):
+        self.move_to(x0, y0)
+        self.button(True, btn)
+        for i in range(1, steps + 1):
+            self.move_to(x0 + (x1 - x0) * i / steps, y0 + (y1 - y0) * i / steps)
+        self.button(False, btn)
+
     def key(self, code, mods=0):
         """Taps a key, holding Super (mods=MOD_SUPER) if asked."""
         if mods:
@@ -321,7 +358,7 @@ class App:
         self.seat = self.conn.bind("wl_seat", 7)
         self.pointer = self.seat.get_pointer()
         self.keyboard = self.seat.get_keyboard()
-        self.win = wl.Window(self.conn, "blue", 300, 200, 0x0000ff, decorations=True)
+        self.win = wl.Window(self.conn, "blue", 300, 200, 0x0000ff)
         self.frac = self.conn.bind("wp_fractional_scale_manager_v1").get_fractional_scale(
             self.win.surface)
         self.conn.roundtrip()
@@ -415,12 +452,10 @@ def test_workspace_cube(wz, ctx):
 
 
 def test_client_window(wz, ctx):
-    """A protocol-level client: decorations, output enter."""
+    """A protocol-level client without xdg-decoration: no title bar."""
     ctx["app"] = app = App(wz)
     win = wz.wait_window("blue")
     check(win["w"] == 300 and win["h"] == 200, f"blue window is {win}")
-    deco = app.win.decoration.last("configure")
-    check(deco and deco["mode"] == 1, f"decoration mode {deco}, want client_side (1)")
     wz.wait(lambda: app.win.surface.last("enter"), "wl_surface.enter", pump=app.conn)
     wz.cmd("move 100 100 blue")
     wz.cmd("idle")
@@ -763,6 +798,83 @@ def test_hotplug(wz, ctx):
     wz.cmd("idle")
 
 
+def test_server_decorations(wz, ctx):
+    vin = ctx["vin"]
+    conn = wz.connect()
+    win = wl.Window(conn, "deco", 300, 200, 0x00aa00, decorations=True)
+    mode = win.decoration.last("configure")
+    check(mode and mode["mode"] == 2, f"decoration mode {mode}, want server_side (2)")
+    g = wz.wait_window("deco")
+    fw, fh = 300 + 2 * BORDER, 200 + TITLE_H + BORDER
+    check((g["w"], g["h"]) == (fw, fh), f"frame {g}, want {fw}x{fh}")
+    wz.cmd("move 600 100 deco")
+    wz.cmd("idle")
+    shot = wz.screenshot()
+    check(shot.bbox((0, 170, 0)) == (601, 130, 901, 330),
+          f"content at {shot.bbox((0, 170, 0))}, want below the title bar")
+    title_px = shot.get(640, 100 + TITLE_H - 3)
+    check(near(title_px, ACTIVE, 14), f"title bar colour {title_px}, want ~{ACTIVE}")
+    check(shot.get(600, 200) == ACTIVE, f"border colour {shot.get(600, 200)}")
+
+    def frame():
+        w = wz.window("deco")
+        return w["x"], w["y"], w["w"], w["h"]
+
+    # maximize button, and back
+    vin.click(*deco_button(600, 100, fw, 1))
+    wz.wait(lambda: "M" in wz.window("deco")["flags"], "maximize button")
+    wz.cmd("idle")  # clicks follow the wobble: let it settle
+    # (the test client keeps its buffer size, so only the position and the
+    # requested size can be checked)
+    check(frame()[:2] == (0, 0), f"maximized frame {frame()}")
+    conn.pump(0.1)
+    cfg = win.toplevel.last("configure")
+    check(cfg["width"] == W and cfg["height"] == H - TITLE_H,
+          f"maximized content size {cfg['width']}x{cfg['height']}")
+    x, y, w, h = frame()
+    vin.click(*deco_button(x, y, w, 1))
+    wz.wait(lambda: "M" not in wz.window("deco")["flags"], "restore button")
+    wz.cmd("idle")
+    check(frame()[:2] == (600, 100), f"restored frame {frame()}")
+
+    # double-click the title bar maximizes
+    vin.click(700, 110)
+    vin.click(700, 110)
+    wz.wait(lambda: "M" in wz.window("deco")["flags"], "double-click maximize")
+    wz.cmd("idle")
+    vin.click(100, 10)
+    vin.click(100, 10)
+    wz.wait(lambda: "M" not in wz.window("deco")["flags"], "double-click restore")
+    wz.cmd("idle")
+
+    # drag the title bar
+    time.sleep(0.45)  # not a double-click
+    vin.drag(700, 110, 500, 300)
+    wz.cmd("idle")
+    check(frame()[:2] == (400, 290), f"title drag moved the frame to {frame()[:2]}")
+
+    # drag the bottom-right corner: the client is asked for a bigger size
+    x, y, w, h = frame()
+    vin.drag(x + w - 1, y + h - 1, x + w + 49, y + h + 39)
+    conn.pump(0.1)
+    cfg = win.toplevel.last("configure")
+    check((cfg["width"], cfg["height"]) == (350, 240),
+          f"resize asked for {cfg['width']}x{cfg['height']}, want 350x240")
+
+    # minimize, then close via the buttons
+    x, y, w, h = frame()
+    vin.click(*deco_button(x, y, w, 2))
+    wz.wait(lambda: "m" in wz.window("deco")["flags"], "minimize button")
+    wz.cmd("activate deco")
+    wz.cmd("idle")
+    vin.click(*deco_button(x, y, w, 0))
+    conn.wait_for(lambda: win.toplevel.last("close") is not None, what="close event")
+    win.destroy()
+    conn.roundtrip()
+    conn.close()
+    wz.cmd("idle")
+
+
 def test_close(wz, ctx):
     ctx["app"].win.destroy()
     ctx["app"].conn.roundtrip()
@@ -780,7 +892,8 @@ TESTS = [test_wallpaper, test_globals, test_window_placement, test_expo, test_sc
          test_workspace_cube, test_client_window, test_click_focus_and_keys,
          test_shortcuts_inhibit, test_pointer_lock_and_confine, test_taskbar_minimize,
          test_workspaces_protocol, test_idle, test_session_lock, test_drag_and_clamp,
-         test_output_scale_transform, test_output_power, test_hotplug, test_close]
+         test_output_scale_transform, test_output_power, test_hotplug,
+         test_server_decorations, test_close]
 
 CONFIG = """
 # exercised by test_config_file
@@ -788,7 +901,7 @@ CONFIG = """
 import_environment = no
 [output HEADLESS-1]
 scale = 2
-transform = 180
+transform = 180   ; upside down (inline comments are allowed)
 [keyboard]
 layout = de
 repeat_rate = 30
@@ -826,6 +939,136 @@ def test_config_file(binary, solid, node):
         log = wz.logtext()
         check("ignoring 'nonsense = 1' in [bogus]" in log,
               "unknown config keys are not reported")
+    finally:
+        code = wz.stop()
+        log = wz.logtext()
+        shutil.rmtree(runtime_dir, ignore_errors=True)
+    check(code == 0, f"wompiz exited with status {code}")
+    return log
+
+
+WS_COLORS = [(220, 40, 40), (40, 200, 60), (50, 80, 230), (230, 210, 40), (200, 50, 200),
+             (40, 210, 210)]
+
+RELOAD_CONFIG = """
+[general]
+workspaces = {n}
+[keys]
+Super+X = {x_action}
+Super+E = none
+{extra_keys}
+[decorations]
+active_color = {color}
+[wallpaper]
+{images}
+"""
+
+
+def test_config_reload(binary, solid, node):
+    """Keys, workspaces, wallpapers and decorations from the config file,
+    changed while running: by saving the file, and with wompizctl."""
+    runtime_dir = tempfile.mkdtemp(prefix="wompiz-test-")
+    os.chmod(runtime_dir, 0o700)
+    marker = os.path.join(runtime_dir, "key-ran")
+    images = ""
+    for i, c in enumerate(WS_COLORS):
+        write_png(os.path.join(runtime_dir, f"ws{i}.png"), 64, 36, c)
+        images += f"image{i + 1} = {runtime_dir}/ws{i}.png\n"
+
+    def config(**kw):
+        args = dict(n=6, x_action="expo", color="#804020", images=images,
+                    extra_keys=f"Super+Z = exec touch {marker}")
+        args.update(kw)
+        return RELOAD_CONFIG.format(**args)
+
+    wz = Wompiz(binary, runtime_dir, node, config())
+    cfg_path = os.path.join(runtime_dir, "config")
+    ctl = os.path.join(os.path.dirname(binary), "wompizctl")
+    try:
+        check(wz.state()["workspaces"] == "6", f"state {wz.state()}")
+        tool = wz.connect()
+        vin = VInput(tool)
+        # key bindings from the file
+        vin.key(KEY_E, MOD_SUPER)
+        check(wz.state()["expo"] == "0", "Super+E = none did not unbind it")
+        vin.key(45, MOD_SUPER)  # KEY_X
+        check(wz.state()["expo"] == "1", "Super+X = expo did not work")
+        vin.key(KEY_ESC)
+        wz.cmd("idle")
+        vin.key(44, MOD_SUPER)  # KEY_Z
+        wz.wait(lambda: os.path.exists(marker), "Super+Z = exec to run")
+
+        # each workspace shows its own image
+        shot = wz.screenshot()
+        check(shot.get(W // 2, H // 2) == WS_COLORS[0], f"ws 1 wallpaper {shot.get(640, 360)}")
+        wz.cmd("workspace 4")
+        wz.cmd("idle")
+        check(wz.screenshot().get(W // 2, H // 2) == WS_COLORS[4], "ws 5 wallpaper")
+        wz.cmd("workspace 0")
+        wz.cmd("idle")
+
+        # a six-sided cube: halfway between faces 1 and 2, both show and the
+        # face behind does not
+        wz.cmd("cube 30")
+        time.sleep(0.3)
+        shot = wz.screenshot()
+        wz.cmd("cube release")
+        wz.cmd("idle")
+
+        def share(pred):
+            return shot.fraction(lambda p: pred(*p))
+        red = share(lambda r, g, b: r > 60 and r > 2.5 * g and r > 2.5 * b)
+        green = share(lambda r, g, b: g > 60 and g > 2.5 * r and g > 2.5 * b)
+        yellow = share(lambda r, g, b: r > 60 and g > 60 and r > 2.5 * b and g > 2.5 * b)
+        check(red > 0.05 and green > 0.05 and yellow < 0.001,
+              f"cube at 30 degrees: red {red:.1%} green {green:.1%} yellow {yellow:.1%}")
+
+        # the title bar colour from the file
+        conn = wz.connect()
+        win = wl.Window(conn, "deco", 300, 200, 0x00aa00, decorations=True)
+        wz.wait_window("deco")
+        wz.cmd("move 100 100 deco")
+        wz.cmd("idle")
+        px = wz.screenshot().get(140, 100 + TITLE_H - 3)
+        check(near(px, (0x80, 0x40, 0x20), 14), f"title colour {px}, want ~#804020")
+
+        # save a new config: fewer workspaces, other keys and colours
+        vin.key(6, MOD_SUPER | 1)  # Super+Shift+5: take the window to workspace 5
+        check(wz.window("deco")["ws"] == 4 and wz.state()["ws"] == "4",
+              f"Super+Shift+5: {wz.window('deco')}")
+        with open(cfg_path + ".tmp", "w") as f:  # the way editors save
+            f.write(config(n=3, x_action="scale", color="#205080", extra_keys=""))
+        os.rename(cfg_path + ".tmp", cfg_path)
+        wz.wait(lambda: wz.state()["workspaces"] == "3", "reload after saving the file")
+        wz.cmd("idle")
+        check(wz.window("deco")["ws"] == 2 and wz.state()["ws"] == "2",
+              f"window not moved off a removed workspace: {wz.window('deco')}")
+        vin.key(45, MOD_SUPER)
+        check(wz.state()["scale"] == "1", "reloaded Super+X = scale did not work")
+        vin.key(KEY_ESC)
+        wz.cmd("idle")
+        os.remove(marker)
+        vin.key(44, MOD_SUPER)
+        time.sleep(0.3)
+        check(not os.path.exists(marker), "removed Super+Z binding still runs")
+        wz.cmd("move 100 100 deco")
+        wz.cmd("idle")
+        px = wz.screenshot().get(140, 100 + TITLE_H - 3)
+        check(near(px, (0x20, 0x50, 0x80), 14), f"reloaded title colour {px}")
+
+        # wompizctl
+        with open(cfg_path, "w") as f:
+            f.write(config(n=5))
+        out = subprocess.run([ctl, "reload"], env=wz.env, capture_output=True, text=True)
+        check(out.returncode == 0 and out.stdout.startswith("ok"),
+              f"wompizctl reload: {out.returncode} {out.stdout!r} {out.stderr!r}")
+        out = subprocess.run([ctl, "state"], env=wz.env, capture_output=True, text=True)
+        check("workspaces=5" in out.stdout, f"wompizctl state: {out.stdout!r}")
+        out = subprocess.run([ctl, "no-such-command"], env=wz.env, capture_output=True)
+        check(out.returncode == 1, f"wompizctl error exit status {out.returncode}")
+        win.destroy()
+        conn.roundtrip()
+        conn.close()
     finally:
         code = wz.stop()
         log = wz.logtext()
@@ -887,15 +1130,17 @@ def main():
         log = wz.logtext()
         shutil.rmtree(runtime_dir, ignore_errors=True)
 
-    if not only or "test_config_file" in only:
+    for extra in (test_config_file, test_config_reload):
+        if only and extra.__name__ not in only:
+            continue
         ran += 1
         t0 = time.time()
         try:
-            log += test_config_file(binary, solid, node)
-            print(f"PASS test_config_file ({time.time() - t0:.1f}s)")
+            log += extra(binary, solid, node)
+            print(f"PASS {extra.__name__} ({time.time() - t0:.1f}s)")
         except Exception as e:
             failed += 1
-            print(f"FAIL test_config_file: {type(e).__name__}: {e}")
+            print(f"FAIL {extra.__name__}: {type(e).__name__}: {e}")
 
     bad = bad_log_lines(log)
     if bad:

@@ -5,19 +5,22 @@ itself with OpenGL ES so it can do the classic Compiz effects:
 
 - **Wobbly windows**: windows are a spring mesh that bends when you drag them
   and jiggles when you let go or maximize.
-- **Desktop cube**: 4 workspaces on a rotating cube with a reflection.
+- **Desktop cube**: 4 workspaces (3 to 8 if you like) on a rotating cube
+  with a reflection.
   Spin it with the keyboard, or grab it with the mouse and throw it around.
 - **Expo**: zoom out to see every workspace, then drag windows between them.
 - **Scale**: spread out every window on the workspace and pick one.
 - **Zoom**: magnify the screen around the pointer.
+- **Title bars** drawn by wompiz, so they wobble and spin with the window.
 - Open/close animations, soft drop shadows, per-window opacity, and a
-  procedural aurora wallpaper with its own colour on each workspace.
+  procedural aurora wallpaper with its own colour on each workspace (or
+  your own images).
 
 ## Build
 
 Needs `wlroots-0.20` (built with Xwayland), `wayland-server`,
 `wayland-protocols`, `xkbcommon`, `libinput`, `xcb`, `xcb-icccm`, `glesv2`,
-`pixman-1`, `meson` and `ninja`. Running X11 apps also needs the `Xwayland` binary.
+`pixman-1`, `pangocairo`, `gdk-pixbuf-2.0`, `meson` and `ninja`. Running X11 apps also needs the `Xwayland` binary.
 
 ```sh
 meson setup build
@@ -53,7 +56,8 @@ A typical session adds a bar, a lock screen and idle handling in the config's
 
 ## Keys
 
-Super is the Windows/logo key.
+Super is the Windows/logo key. These are the defaults; the `[keys]` section
+of the config changes them (see [config.example](config.example)).
 
 | Keys | Action |
 | --- | --- |
@@ -66,7 +70,8 @@ Super is the Windows/logo key.
 | Super+right-drag | resize window |
 | Ctrl+Alt+Left/Right | rotate the cube (add Shift to take the window along) |
 | Ctrl+Alt+drag | spin the cube by hand, release to snap |
-| Super+1..4 | go to workspace (Super+Shift+1..4 sends the window there) |
+| Super+1..8 | go to workspace (Super+Shift+1..8 sends the window there) |
+| Super+Left/Right, Ctrl+Alt+Left/Right | previous/next workspace (add Shift to take the window) |
 | Super+E | expo; click a workspace or drag windows between them |
 | Super+Tab or Super+W | scale; click a window to pick it |
 | Alt+Tab | cycle windows |
@@ -76,6 +81,10 @@ Super is the Windows/logo key.
 | Super+Esc | take shortcuts back from an app that inhibits them (VMs, remote desktops) |
 | 3-finger swipe left/right | turn the cube |
 | 4-finger swipe up / down | expo / scale (or close them) |
+
+Title bars: drag to move, double-click to maximize, drag an edge or corner
+to resize, and the buttons minimize, maximize and close.
+| Super+Shift+R | reload the config |
 | Super+Shift+E or Ctrl+Alt+Backspace | quit |
 
 ## Settings
@@ -84,9 +93,14 @@ wompiz reads an INI file from `$WOMPIZ_CONFIG`, else
 `$XDG_CONFIG_HOME/wompiz/config` (normally `~/.config/wompiz/config`).
 [`config.example`](config.example) lists every key: outputs (mode, scale,
 rotation, position), keyboard layout and repeat, touchpad and mouse
-settings, wobbly tuning, terminal, launcher and autostart commands.
-Mistakes are logged and skipped. Changes need a restart for now. Monitors can
-also be changed live with `wlr-randr` or `kanshi`.
+settings, key bindings, number of workspaces, which effects are on, title
+bar look, wallpaper images, wobbly tuning, terminal, launcher and autostart
+commands. Mistakes are logged and skipped.
+
+Saving the file applies it at once (autostart commands only run at login).
+`wompizctl reload` or Super+Shift+R reload it by hand. Monitors can also be
+changed live with `wlr-randr` or `kanshi`; a reload only touches monitors
+whose section changed.
 
 These environment variables override the file:
 
@@ -112,7 +126,8 @@ without effects.
 
 ## Supported protocols
 
-- Windows: xdg-shell, xdg-decoration (client-side), xdg-activation,
+- Windows: xdg-shell, xdg-decoration and KDE server-decoration (server- or
+  client-side), xdg-activation,
   viewporter, single-pixel-buffer, fractional-scale, presentation-time,
   content-type, tearing-control, cursor-shape
 - Desktop: wlr-layer-shell (bars, launchers, wallpapers),
@@ -130,8 +145,7 @@ without effects.
 
 ## Not done yet
 
-- Server-side decorations: apps draw their own title bars
-- Remappable keys, and reloading the config without a restart
+- Damage tracking and direct scan-out: every frame is redrawn (Phase 3)
 - See [plan.md](plan.md) for the roadmap
 
 ## Tests
@@ -149,7 +163,8 @@ This runs two suites:
   [`tests/wl.py`](tests/wl.py) (a small pure-Python client): virtual
   keyboard and mouse, pointer lock, shortcut inhibiting, lock screen
   (including a crashing locker), idle, taskbar, workspaces, monitor rotation
-  and scale, DPMS, hotplug and a config file. It needs a GPU render node and
+  and scale, DPMS, hotplug, title bars, and a config file that is edited
+  while running (keys, a six-sided cube, wallpapers, colours). It needs a GPU render node and
   `grim`, and is skipped without them. Run some tests only with
   `python3 tests/headless_test.py build/wompiz build/tests/solid-client test_idle`.
 
@@ -167,14 +182,18 @@ the path as `$WOMPIZ_SOCK`. It takes one command per line, and replies
 `ok …` or `error …`:
 
 ```sh
-echo "expo toggle" | socat - UNIX-CONNECT:$WOMPIZ_SOCK
+wompizctl expo toggle
+wompizctl reload
 ```
+
+`wompizctl` is installed with wompiz; any tool that writes to a Unix socket
+works too (`echo "expo toggle" | socat - UNIX-CONNECT:$WOMPIZ_SOCK`).
 
 Commands: `expo on|off|toggle`, `scale on|off|toggle`, `workspace N`,
 `rotate left|right`, `zoom F`, `windows`, `state`, `outputs`,
 `move X Y TITLE`, `minimize TITLE`, `activate TITLE`, `warp X Y`,
-`idle` (replies once animations finish), `quit`. The tests also use
-`output-add W H` and `output-remove NAME`. `src/ipc.c` documents the reply
+`reload`, `idle` (replies once animations finish), `quit`. The tests also
+use `output-add W H`, `output-remove NAME` and `cube ANGLE|release`. `src/ipc.c` documents the reply
 formats.
 
 ## Layout
@@ -186,7 +205,10 @@ formats.
   lock, gestures
 - `src/session.c`: lock screen, idle, taskbars, workspaces, decorations,
   autostart
-- `src/config.c`: the config file
+- `src/config.c`: the config file, key bindings, live reload
+- `src/deco.c`: title bars (cairo/pango) and their hit testing
+- `src/wallpaper.c`: image wallpapers (gdk-pixbuf)
+- `tools/wompizctl.c`: command-line client for the control socket
 - `src/render.c`: all GL drawing (windows, shadows, cube, expo, scale, zoom)
 - `src/wobbly.c`: the spring-mesh model behind wobbly windows
 - `src/ipc.c`: the control socket

@@ -28,7 +28,7 @@
 #include <wlr/util/box.h>
 #include <wlr/xwayland.h>
 
-#define NUM_WS 4
+#define MAX_WS 8 /* workspaces (cube faces): 3 .. MAX_WS, 4 by default */
 #define WOB_G 4 /* wobbly control grid is WOB_G x WOB_G */
 
 enum wz_cursor_mode {
@@ -38,6 +38,25 @@ enum wz_cursor_mode {
 	CUR_CUBE_DRAG,
 	CUR_EXPO_DRAG,
 	CUR_EXPO_CLICK,
+};
+
+/* Parts of a server-side decoration (deco.c). */
+enum wz_deco_part {
+	DECO_NONE, DECO_TITLE, DECO_MINIMIZE, DECO_MAXIMIZE, DECO_CLOSE, DECO_EDGE,
+};
+
+/* How far the decoration reaches out from the window's geometry box. */
+struct wz_deco_ext {
+	int top, left, right, bottom;
+};
+
+/* What a title bar texture was rendered for. */
+struct wz_title_look {
+	int w, h; /* logical size */
+	float scale;
+	bool active, maximized;
+	enum wz_deco_part hover, pressed;
+	int generation; /* bumped when the config changes */
 };
 
 struct wz_wobbly {
@@ -75,6 +94,9 @@ struct wz_view {
 	struct wl_listener ftl_fullscreen;
 	struct wl_listener set_title, set_app_id; /* X11: set_class */
 	struct wlr_xdg_toplevel_decoration_v1 *decoration;
+	struct wlr_texture *deco_tex; /* rendered title bar */
+	struct wz_title_look deco_look;
+	char *deco_title;
 
 	/* output the window was on before a layout change (output.c) */
 	struct wz_output *fit_from;
@@ -113,6 +135,8 @@ struct wz_ghost {
 	int w, h;
 	float opacity, t; /* t: 0 -> 1 close animation progress */
 	struct wz_wobbly wob;
+	struct wlr_texture *deco_tex; /* the title bar, if it had one */
+	struct wlr_box deco_box; /* where, relative to x, y */
 };
 
 struct wz_layer {
@@ -143,8 +167,8 @@ struct wz_output {
 	bool gamma_dirty; /* a night-light client changed the gamma ramp */
 
 	/* offscreen per-workspace render targets for the cube and expo */
-	GLuint ws_fbo[NUM_WS], ws_tex[NUM_WS];
-	int fbo_w, fbo_h;
+	GLuint ws_fbo[MAX_WS], ws_tex[MAX_WS];
+	int fbo_w, fbo_h, fbo_n;
 
 	struct wl_listener frame, request_state, destroy, damage, needs_frame;
 };
@@ -153,6 +177,7 @@ struct wz_keyboard {
 	struct wl_list link;
 	struct wz_server *server;
 	struct wlr_keyboard *wlr_keyboard;
+	bool is_virtual; /* brings its own keymap */
 	struct wl_listener modifiers, key, destroy;
 };
 
@@ -169,6 +194,28 @@ struct wz_output_cfg {
 	int x, y;
 	int adaptive_sync; /* -1 = unset */
 };
+
+/* What a key binding does ([keys] section, see config.c). */
+enum wz_action {
+	ACT_NONE, /* "none": removes a default binding */
+	ACT_EXEC, ACT_TERMINAL, ACT_LAUNCHER,
+	ACT_CLOSE, ACT_MAXIMIZE, ACT_FULLSCREEN, ACT_MINIMIZE,
+	ACT_EXPO, ACT_SCALE, ACT_CYCLE,
+	ACT_WORKSPACE, ACT_MOVE_TO_WORKSPACE, /* arg: index, or WS_PREV/WS_NEXT */
+	ACT_ZOOM_IN, ACT_ZOOM_OUT, ACT_RELOAD, ACT_QUIT,
+};
+#define WS_PREV (-1)
+#define WS_NEXT (-2)
+
+struct wz_binding {
+	uint32_t mods; /* WLR_MODIFIER_* */
+	uint32_t sym; /* lower-case keysym */
+	enum wz_action action;
+	int arg;
+	char *cmd; /* ACT_EXEC */
+};
+
+enum wz_wall_mode { WALL_FILL, WALL_FIT, WALL_STRETCH, WALL_CENTER };
 
 /* [mouse] / [touchpad] sections; -1 / NAN keep the libinput default. */
 struct wz_input_cfg {
@@ -192,6 +239,22 @@ struct wz_config {
 	int n_autostart;
 	int import_environment; /* -1 = only when running on a real seat */
 	bool gestures;
+	int workspaces; /* 3 .. MAX_WS */
+	struct wz_binding *bindings;
+	int n_bindings;
+	struct { /* [effects] */
+		bool wobbly, cube, cube_reflection, open_close, shadows;
+	} fx;
+	struct { /* [decorations] */
+		bool server_side; /* preferred mode; clients may still ask for theirs */
+		int title_height, border_width, corner_radius;
+		char *font;
+		float active[3], inactive[3], active_text[3], inactive_text[3];
+	} deco;
+	struct { /* [wallpaper] */
+		char *image[MAX_WS + 1]; /* [0]: every workspace, [i]: workspace i */
+		enum wz_wall_mode mode;
+	} wall;
 };
 
 struct wz_server {
@@ -216,17 +279,21 @@ struct wz_server {
 	struct wlr_xcursor_manager *cursor_mgr;
 	struct wlr_seat *seat;
 	struct wl_list keyboards;
+	struct wl_list pointers; /* physical pointers, for libinput settings */
 	enum wz_cursor_mode cursor_mode;
 	struct wz_view *grabbed;
 	double grab_x, grab_y;
 	struct wlr_box grab_box;
 	uint32_t resize_edges;
 	double drag_start_x, drag_start_y;
+	bool unmaximize_pending; /* dragging a maximized window, not moved yet */
+	double press_x, press_y;
 	struct wz_layer *focused_layer;
 	double ptr_sx, ptr_sy; /* last pointer position on the focused surface */
 
 	/* ---- effect state ---- */
 	int ws; /* current workspace */
+	int num_ws; /* number of workspaces (cube faces) */
 	/* cube: angle in degrees, face i sits at i*90 */
 	double cube_angle, cube_angle_target;
 	double cube_pitch, cube_pitch_target;
@@ -244,6 +311,9 @@ struct wz_server {
 	struct timespec last_tick;
 	bool animating;
 	struct wz_config cfg;
+	const char *config_arg; /* -c FILE, if given */
+	int config_watch_fd, config_watch_wd;
+	struct wl_event_source *config_watch_source, *config_reload_timer;
 
 	/* ---- protocols (output.c, input.c, session.c) ---- */
 	struct wlr_output_manager_v1 *output_manager;
@@ -266,10 +336,25 @@ struct wz_server {
 	struct wlr_ext_foreign_toplevel_list_v1 *ext_toplevels;
 	struct wlr_ext_workspace_manager_v1 *workspace_manager;
 	struct wlr_ext_workspace_group_handle_v1 *workspace_group;
-	struct wlr_ext_workspace_handle_v1 *workspace_handles[NUM_WS];
+	struct wlr_ext_workspace_handle_v1 *workspace_handles[MAX_WS];
 	int workspace_reported;
 	struct wlr_tearing_control_manager_v1 *tearing;
 	struct wlr_gamma_control_manager_v1 *gamma;
+	struct wlr_server_decoration_manager *kde_deco;
+
+	/* ---- server-side decorations (deco.c) ---- */
+	struct wlr_texture *deco_px[2]; /* border colour: inactive, active */
+	int deco_generation;
+	struct wz_view *deco_hover, *deco_pressed;
+	enum wz_deco_part deco_hover_part, deco_pressed_part;
+	struct wz_view *last_title_view; /* double-click detection */
+	uint32_t last_title_click;
+	enum wz_deco_part hit_part; /* what view_at found, if not a surface */
+	uint32_t hit_edges;
+
+	/* ---- wallpapers (wallpaper.c) ---- */
+	struct wlr_texture *wall_tex[MAX_WS]; /* per workspace, NULL = aurora */
+	struct wlr_texture *wall_owned[MAX_WS + 1];
 
 	/* listeners on globals; removed in one go at shutdown */
 	struct wl_listener *global_listeners[64];
@@ -327,18 +412,27 @@ void view_for_each_surface(struct wz_view *view, wlr_surface_iterator_func_t it,
 	void *data);
 int view_height(struct wz_view *view);
 void workspace_switch(struct wz_server *server, int ws, struct wz_view *carry);
+void workspace_rotate(struct wz_server *server, int direction, bool carry_focused);
+void workspaces_set_count(struct wz_server *server, int count);
 void wz_expo_toggle(struct wz_server *server);
 void wz_scale_toggle(struct wz_server *server);
-bool wz_keybinding(struct wz_server *server, uint32_t sym, uint32_t mods);
+bool wz_fixed_key(struct wz_server *server, uint32_t sym, uint32_t mods);
+void wz_run_action(struct wz_server *server, const struct wz_binding *binding);
+double ws_step(struct wz_server *server);
 
 /* config.c */
 void config_load(struct wz_config *config, const char *path);
+void config_free(struct wz_config *config);
 struct wz_output_cfg *config_find_output(struct wz_config *config, const char *name);
+void config_reload(struct wz_server *server);
+void config_watch_init(struct wz_server *server);
+void config_watch_finish(struct wz_server *server);
 
 /* output.c */
 void output_init(struct wz_server *server);
 void output_update_surfaces(struct wz_server *server);
 void output_manager_schedule_update(struct wz_server *server);
+void output_config_changed(struct wz_server *server, struct wz_config *old);
 bool output_add_headless(struct wz_server *server, int width, int height);
 bool output_remove(struct wz_server *server, const char *name);
 int output_transform_parse(const char *s);
@@ -346,6 +440,7 @@ const char *output_transform_name(int transform);
 
 /* input.c */
 void input_init(struct wz_server *server);
+void input_config_changed(struct wz_server *server, struct wz_config *old);
 void input_notify_activity(struct wz_server *server);
 bool input_shortcuts_inhibited(struct wz_server *server);
 void input_pointer_focus_changed(struct wz_server *server);
@@ -364,6 +459,22 @@ void toplevel_map(struct wz_view *view);
 void toplevel_unmap(struct wz_view *view);
 void toplevel_update_state(struct wz_view *view);
 void decoration_view_initialized(struct wz_view *view);
+void session_workspaces_changed(struct wz_server *server);
+
+/* deco.c */
+bool view_wants_ssd(struct wz_view *view);
+struct wz_deco_ext view_deco_ext(struct wz_view *view);
+enum wz_deco_part deco_part_at(struct wz_view *view, double lx, double ly,
+	uint32_t *edges);
+void deco_prepare(struct wz_server *server);
+void deco_config_changed(struct wz_server *server);
+struct wlr_texture *deco_take_texture(struct wz_view *view);
+void deco_view_destroy(struct wz_view *view);
+void deco_finish(struct wz_server *server);
+
+/* wallpaper.c */
+void wallpaper_load(struct wz_server *server);
+void wallpaper_finish(struct wz_server *server);
 
 /* ipc.c */
 void ipc_init(struct wz_server *server, const char *wayland_display);

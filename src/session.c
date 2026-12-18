@@ -248,29 +248,40 @@ static void idle_update(struct wz_server *s) {
 }
 
 /* ---------------------------------------------------------- decorations
- * No server-side decorations yet (Phase 2): tell clients to draw their own. */
+ * The config says which mode we prefer ([decorations] mode, server by
+ * default); a client that asks for a mode gets it. deco.c draws them. */
 
 struct wz_decoration {
+	struct wz_server *server;
 	struct wlr_xdg_toplevel_decoration_v1 *deco;
 	struct wl_listener request_mode, destroy;
 };
 
-static void decoration_apply(struct wlr_xdg_toplevel_decoration_v1 *deco) {
-	if (deco->toplevel->base->initialized) {
-		wlr_xdg_toplevel_decoration_v1_set_mode(deco,
-			WLR_XDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE);
+static void decoration_apply(struct wz_server *s,
+		struct wlr_xdg_toplevel_decoration_v1 *deco) {
+	if (!deco->toplevel->base->initialized) {
+		return;
+	}
+	enum wlr_xdg_toplevel_decoration_v1_mode mode = deco->requested_mode;
+	if (mode == WLR_XDG_TOPLEVEL_DECORATION_V1_MODE_NONE) {
+		mode = s->cfg.deco.server_side ?
+			WLR_XDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE :
+			WLR_XDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE;
+	}
+	if (deco->scheduled_mode != mode) { /* each set_mode sends a configure */
+		wlr_xdg_toplevel_decoration_v1_set_mode(deco, mode);
 	}
 }
 
 void decoration_view_initialized(struct wz_view *v) {
 	if (v->decoration) {
-		decoration_apply(v->decoration);
+		decoration_apply(v->server, v->decoration);
 	}
 }
 
 static void decoration_request_mode(struct wl_listener *listener, void *data) {
 	struct wz_decoration *d = wl_container_of(listener, d, request_mode);
-	decoration_apply(d->deco);
+	decoration_apply(d->server, d->deco);
 }
 
 static void decoration_destroy(struct wl_listener *listener, void *data) {
@@ -285,8 +296,10 @@ static void decoration_destroy(struct wl_listener *listener, void *data) {
 }
 
 static void new_decoration(struct wl_listener *listener, void *data) {
+	struct wz_server *s = wl_container_of(listener, s, new_decoration);
 	struct wlr_xdg_toplevel_decoration_v1 *deco = data;
 	struct wz_decoration *d = calloc(1, sizeof(*d));
+	d->server = s;
 	d->deco = deco;
 	d->request_mode.notify = decoration_request_mode;
 	wl_signal_add(&deco->events.request_mode, &d->request_mode);
@@ -296,7 +309,7 @@ static void new_decoration(struct wl_listener *listener, void *data) {
 	if (v) {
 		v->decoration = deco;
 	}
-	decoration_apply(deco);
+	decoration_apply(s, deco);
 }
 
 /* ------------------------------------------------------ foreign toplevels */
@@ -325,6 +338,7 @@ static void toplevel_update_names(struct wz_view *v) {
 static void view_set_title(struct wl_listener *listener, void *data) {
 	struct wz_view *v = wl_container_of(listener, v, set_title);
 	toplevel_update_names(v);
+	server_damage(v->server); /* redraw the title bar */
 }
 
 static void view_set_app_id(struct wl_listener *listener, void *data) {
@@ -445,11 +459,19 @@ static void workspace_commit(struct wl_listener *listener, void *data) {
 	}
 }
 
-static void workspaces_init(struct wz_server *s) {
-	s->workspace_manager = wlr_ext_workspace_manager_v1_create(s->display, 1);
-	s->workspace_group = wlr_ext_workspace_group_handle_v1_create(
-		s->workspace_manager, 0);
-	for (int i = 0; i < NUM_WS; i++) {
+/* Creates or destroys workspace handles to match s->num_ws. */
+void session_workspaces_changed(struct wz_server *s) {
+	for (int i = s->num_ws; i < MAX_WS; i++) {
+		if (s->workspace_handles[i]) {
+			wlr_ext_workspace_handle_v1_destroy(s->workspace_handles[i]);
+			s->workspace_handles[i] = NULL;
+		}
+	}
+	for (int i = 0; i < s->num_ws; i++) {
+		if (s->workspace_handles[i]) {
+			wlr_ext_workspace_handle_v1_set_active(s->workspace_handles[i], i == s->ws);
+			continue;
+		}
 		char id[32], name[16];
 		snprintf(id, sizeof(id), "wompiz-workspace-%d", i + 1);
 		snprintf(name, sizeof(name), "%d", i + 1);
@@ -465,6 +487,13 @@ static void workspaces_init(struct wz_server *s) {
 		s->workspace_handles[i] = h;
 	}
 	s->workspace_reported = s->ws;
+}
+
+static void workspaces_init(struct wz_server *s) {
+	s->workspace_manager = wlr_ext_workspace_manager_v1_create(s->display, 1);
+	s->workspace_group = wlr_ext_workspace_group_handle_v1_create(
+		s->workspace_manager, 0);
+	session_workspaces_changed(s);
 	server_listen(s, &s->workspace_manager->events.commit, &s->workspace_commit,
 		workspace_commit);
 }
@@ -516,10 +545,9 @@ void session_init(struct wz_server *s) {
 		wlr_xdg_decoration_manager_v1_create(s->display);
 	server_listen(s, &deco->events.new_toplevel_decoration, &s->new_decoration,
 		new_decoration);
-	struct wlr_server_decoration_manager *kde_deco =
-		wlr_server_decoration_manager_create(s->display);
-	wlr_server_decoration_manager_set_default_mode(kde_deco,
-		WLR_SERVER_DECORATION_MANAGER_MODE_CLIENT);
+	/* GTK 3 and some Qt apps use KDE's protocol; deco_config_changed()
+	 * sets its default mode from the config */
+	s->kde_deco = wlr_server_decoration_manager_create(s->display);
 
 	s->foreign_toplevels = wlr_foreign_toplevel_manager_v1_create(s->display);
 	s->ext_toplevels = wlr_ext_foreign_toplevel_list_v1_create(s->display, 1);

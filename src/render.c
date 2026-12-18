@@ -44,6 +44,7 @@ static struct {
 
 /* the output being drawn, and its transform matrix */
 static struct wlr_output *cur_output;
+static struct wz_server *srv;
 static float cur_otx[16];
 
 /* ------------------------------------------------------------------ math */
@@ -319,6 +320,7 @@ bool render_init(struct wz_server *server) {
 		wlr_log(WLR_ERROR, "wompiz needs the GLES2 renderer (WLR_RENDERER=gles2)");
 		return false;
 	}
+	srv = server;
 	return true;
 }
 
@@ -497,10 +499,15 @@ static const float palettes[][3][3] = {
 	{ { 0.18, 0.06, 0.24 }, { 0.04, 0.02, 0.08 }, { 0.80, 0.25, 0.70 } },
 	{ { 0.04, 0.17, 0.13 }, { 0.01, 0.05, 0.05 }, { 0.30, 0.85, 0.45 } },
 	{ { 0.24, 0.10, 0.04 }, { 0.07, 0.02, 0.03 }, { 0.95, 0.55, 0.15 } },
+	{ { 0.20, 0.05, 0.08 }, { 0.06, 0.01, 0.03 }, { 0.95, 0.30, 0.35 } },
+	{ { 0.04, 0.12, 0.22 }, { 0.01, 0.03, 0.07 }, { 0.35, 0.55, 0.95 } },
+	{ { 0.16, 0.16, 0.05 }, { 0.04, 0.05, 0.01 }, { 0.85, 0.80, 0.25 } },
+	{ { 0.10, 0.10, 0.12 }, { 0.03, 0.03, 0.04 }, { 0.70, 0.75, 0.85 } },
 	{ { 0.02, 0.02, 0.04 }, { 0.00, 0.00, 0.00 }, { 0.20, 0.25, 0.45 } }, /* space */
 };
+#define SPACE_PALETTE MAX_WS
 
-static void draw_wallpaper(const mat4 mvp, int pal, double x, double y, double w,
+static void draw_aurora(const mat4 mvp, int pal, double x, double y, double w,
 		double h, float alpha) {
 	const float (*c)[3] = palettes[pal];
 	use_prog(&gl.wall, mvp);
@@ -510,6 +517,55 @@ static void draw_wallpaper(const mat4 mvp, int pal, double x, double y, double w
 	glUniform1f(gl.wall.seed, pal * 1.7f);
 	glUniform1f(gl.wall.alpha, alpha);
 	draw_rect(&gl.wall, x, y, w, h, 0, 0, 1, 1);
+}
+
+static void draw_texture(struct wlr_texture *tex, const mat4 mvp,
+	const struct deform *d, double lx, double ly, double w, double h,
+	const struct wlr_fbox *src, float alpha, float dim);
+
+/* Workspace pal's wallpaper: its image if it has one, else the aurora. */
+static void draw_wallpaper(const mat4 mvp, int pal, double x, double y, double w,
+		double h, float alpha) {
+	struct wlr_texture *img = pal < MAX_WS && srv ? srv->wall_tex[pal] : NULL;
+	enum wz_wall_mode mode = srv ? srv->cfg.wall.mode : WALL_FILL;
+	if (!img || mode == WALL_FIT || mode == WALL_CENTER) {
+		draw_aurora(mvp, pal, x, y, w, h, alpha);
+	}
+	if (!img) {
+		return;
+	}
+	double tw = img->width, th = img->height;
+	struct wlr_fbox src = { 0, 0, tw, th };
+	double dx = 0, dy = 0, dw = w, dh = h;
+	switch (mode) {
+	case WALL_FILL: /* cover the output, cropping the image */
+		if (tw / th > w / h) {
+			src.width = th * w / h;
+			src.x = (tw - src.width) / 2;
+		} else {
+			src.height = tw * h / w;
+			src.y = (th - src.height) / 2;
+		}
+		break;
+	case WALL_FIT: /* all of the image, letterboxed */
+		if (tw / th > w / h) {
+			dh = w * th / tw;
+		} else {
+			dw = h * tw / th;
+		}
+		break;
+	case WALL_CENTER: /* 1:1, cropped to the output */
+		dw = fmin(w, tw);
+		dh = fmin(h, th);
+		src = (struct wlr_fbox){ (tw - dw) / 2, (th - dh) / 2, dw, dh };
+		break;
+	case WALL_STRETCH:
+		break;
+	}
+	dx = (w - dw) / 2;
+	dy = (h - dh) / 2;
+	struct deform d = { .x = x, .y = y };
+	draw_texture(img, mvp, &d, dx, dy, dw, dh, &src, alpha, 1);
 }
 
 /* ------------------------------------------------------------ surfaces */
@@ -580,22 +636,35 @@ static void render_view(struct wz_server *s, struct wz_view *v, const mat4 proj,
 
 	struct deform d = { .wob = &v->wob, .x = v->x, .y = v->y, .w = w, .h = h };
 	struct wlr_box geo = view_local_geo(v);
+	struct wz_deco_ext ext = view_deco_ext(v);
+	/* the frame: geometry plus server-side decoration, window-local */
+	struct wlr_box frame = { geo.x - ext.left, geo.y - ext.top,
+		geo.width + ext.left + ext.right, geo.height + ext.top + ext.bottom };
 	/* clients that draw their own shadows (CSD) have a geometry inset */
-	bool own_shadow = geo.x > 0 || geo.y > 0;
-	if (!v->fullscreen && !own_shadow) {
-		if (geo.width <= 0 || geo.height <= 0) {
-			geo = (struct wlr_box){ 0, 0, w, h };
+	bool own_shadow = !ext.top && (geo.x > 0 || geo.y > 0);
+	if (!v->fullscreen && !own_shadow && s->cfg.fx.shadows) {
+		draw_shadow(mvp, &d, frame, alpha);
+	}
+	if (ext.top && v->deco_tex) {
+		draw_texture(v->deco_tex, mvp, &d, frame.x, frame.y, frame.width, ext.top,
+			NULL, alpha, dim);
+		struct wlr_texture *px = s->deco_px[focused_view(s) == v];
+		if (px && ext.left) {
+			draw_texture(px, mvp, &d, frame.x, geo.y, ext.left,
+				geo.height + ext.bottom, NULL, alpha, dim);
+			draw_texture(px, mvp, &d, geo.x + geo.width, geo.y, ext.right,
+				geo.height + ext.bottom, NULL, alpha, dim);
+			draw_texture(px, mvp, &d, geo.x, geo.y + geo.height, geo.width,
+				ext.bottom, NULL, alpha, dim);
 		}
-		draw_shadow(mvp, &d, geo, alpha);
 	}
 	struct surf_ctx ctx = { .mvp = mvp, .d = d, .alpha = alpha, .dim = dim };
 	view_for_each_surface(v, draw_surface_iter, &ctx);
 
 	if (in_scale && s->scale_hover == v && s->scale_t > 0.5) {
 		float a = ease(s->scale_t);
-		draw_frame_rect(mvp, geo.x + v->x, geo.y + v->y,
-			geo.width ? geo.width : w, geo.height ? geo.height : h,
-			4 / fmax(scale, 0.05), 0.35, 0.65, 1.0, a);
+		draw_frame_rect(mvp, frame.x + v->x, frame.y + v->y, frame.width,
+			frame.height, 4 / fmax(scale, 0.05), 0.35, 0.65, 1.0, a);
 	}
 }
 
@@ -609,6 +678,11 @@ static void render_ghost(struct wz_ghost *g, const mat4 proj) {
 	double cx = g->x + g->w / 2.0, cy = g->y + g->h / 2.0;
 	centre_transform(mvp, proj, cx, cy, 1 - 0.2 * e, cx, cy + 30 * e);
 	struct deform d = { .wob = &g->wob, .x = g->x, .y = g->y, .w = g->w, .h = g->h };
+	if (g->deco_tex) {
+		draw_texture(g->deco_tex, mvp, &d, g->deco_box.x, g->deco_box.y,
+			g->deco_box.width, g->deco_box.height, NULL, g->opacity * (1 - e),
+			1 - 0.3 * e);
+	}
 	draw_texture(cb->texture, mvp, &d, 0, 0, g->w, g->h, NULL,
 		g->opacity * (1 - e), 1 - 0.3 * e);
 }
@@ -628,7 +702,8 @@ static void render_layer(struct wz_output *o, int layer, const mat4 proj) {
 /* Draws one workspace as seen on output o. */
 static void render_ws(struct wz_output *o, int ws, const mat4 proj, bool live) {
 	struct wz_server *s = o->server;
-	draw_wallpaper(proj, ws % 4, o->box.x, o->box.y, o->box.width, o->box.height, 1);
+	draw_wallpaper(proj, ws % MAX_WS, o->box.x, o->box.y, o->box.width,
+		o->box.height, 1);
 	render_layer(o, ZWLR_LAYER_SHELL_V1_LAYER_BACKGROUND, proj);
 	render_layer(o, ZWLR_LAYER_SHELL_V1_LAYER_BOTTOM, proj);
 
@@ -665,14 +740,14 @@ static void render_ws(struct wz_output *o, int ws, const mat4 proj, bool live) {
 
 /* ------------------------------------------------------- offscreen faces */
 
-static void ensure_fbos(struct wz_output *o, int w, int h) {
-	if (o->fbo_w == w && o->fbo_h == h && o->ws_fbo[0]) {
+static void ensure_fbos(struct wz_output *o, int w, int h, int n) {
+	if (o->fbo_w == w && o->fbo_h == h && o->fbo_n == n && o->ws_fbo[0]) {
 		return;
 	}
 	render_output_cleanup(o);
-	glGenTextures(NUM_WS, o->ws_tex);
-	glGenFramebuffers(NUM_WS, o->ws_fbo);
-	for (int i = 0; i < NUM_WS; i++) {
+	glGenTextures(n, o->ws_tex);
+	glGenFramebuffers(n, o->ws_fbo);
+	for (int i = 0; i < n; i++) {
 		glBindTexture(GL_TEXTURE_2D, o->ws_tex[i]);
 		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA,
 			GL_UNSIGNED_BYTE, NULL);
@@ -687,16 +762,17 @@ static void ensure_fbos(struct wz_output *o, int w, int h) {
 	glBindTexture(GL_TEXTURE_2D, 0);
 	o->fbo_w = w;
 	o->fbo_h = h;
+	o->fbo_n = n;
 }
 
 void render_output_cleanup(struct wz_output *o) {
 	if (o->ws_fbo[0]) {
-		glDeleteFramebuffers(NUM_WS, o->ws_fbo);
-		glDeleteTextures(NUM_WS, o->ws_tex);
+		glDeleteFramebuffers(o->fbo_n, o->ws_fbo);
+		glDeleteTextures(o->fbo_n, o->ws_tex);
 	}
 	memset(o->ws_fbo, 0, sizeof(o->ws_fbo));
 	memset(o->ws_tex, 0, sizeof(o->ws_tex));
-	o->fbo_w = o->fbo_h = 0;
+	o->fbo_w = o->fbo_h = o->fbo_n = 0;
 }
 
 /* Each workspace is drawn upright (no output transform) into a texture
@@ -704,10 +780,11 @@ void render_output_cleanup(struct wz_output *o) {
 static void render_faces(struct wz_output *o, GLint target_fb, int pw, int ph) {
 	int tw, th;
 	wlr_output_transformed_resolution(o->wlr_output, &tw, &th);
-	ensure_fbos(o, tw, th);
+	int n = o->server->num_ws;
+	ensure_fbos(o, tw, th, n);
 	mat4 proj;
 	m_ortho_box(proj, &o->box);
-	for (int i = 0; i < NUM_WS; i++) {
+	for (int i = 0; i < n; i++) {
 		glBindFramebuffer(GL_FRAMEBUFFER, o->ws_fbo[i]);
 		glViewport(0, 0, tw, th);
 		glClearColor(0, 0, 0, 1);
@@ -749,16 +826,26 @@ static void transform_pt(const mat4 m, const float p[3], float out[3]) {
 	}
 }
 
+/* The cube is a prism with one face per workspace: an N-gon seen from
+ * above. Faces are W wide, so the N-gon's apothem is (W/2) / tan(pi/N);
+ * for 4 workspaces that is W/2, an actual cube. */
+static void prism_size(int n, float W, float *apothem, float *radius) {
+	*apothem = (W / 2) / tanf(M_PI / n);
+	*radius = (W / 2) / sinf(M_PI / n);
+}
+
 static void draw_cube_body(struct wz_output *o, const mat4 proj, const mat4 view,
 		float alpha) {
-	float W = o->box.width, H = o->box.height, a = W / 2;
-	struct face faces[NUM_WS + 2];
+	int n = o->server->num_ws;
+	float W = o->box.width, H = o->box.height, a, R;
+	prism_size(n, W, &a, &R);
+	struct face faces[MAX_WS * 3];
 	int nf = 0;
-	for (int i = 0; i < NUM_WS; i++) {
-		/* face i is face 0 rotated by i*90 degrees around y */
-		float ang = i * M_PI / 2, cs = cosf(ang), sn = sinf(ang);
-		float base[4][3] = { { -a, H / 2, a }, { a, H / 2, a }, { -a, -H / 2, a },
-			{ a, -H / 2, a } };
+	for (int i = 0; i < n; i++) {
+		/* face i is face 0 (facing +z) turned by i*360/n degrees around y */
+		float ang = i * 2 * M_PI / n, cs = cosf(ang), sn = sinf(ang);
+		float base[4][3] = { { -W / 2, H / 2, a }, { W / 2, H / 2, a },
+			{ -W / 2, -H / 2, a }, { W / 2, -H / 2, a } };
 		struct face *f = &faces[nf++];
 		for (int k = 0; k < 4; k++) {
 			f->c[k][0] = base[k][0] * cs + base[k][2] * sn;
@@ -769,17 +856,24 @@ static void draw_cube_body(struct wz_output *o, const mat4 proj, const mat4 view
 		f->n[1] = 0;
 		f->n[2] = cs;
 		f->ws = i;
+		/* the caps are N-gons: one triangle per face edge, drawn as a
+		 * quad whose bottom edge collapses into the centre */
+		for (int cap = 0; cap < 2; cap++) {
+			int top = cap ? 2 : 0; /* corners on this cap's edge */
+			struct face *t = &faces[nf++];
+			memcpy(t->c[0], f->c[top], sizeof(t->c[0]));
+			memcpy(t->c[1], f->c[top + 1], sizeof(t->c[1]));
+			float y = cap ? -H / 2 : H / 2;
+			const float ctr[3] = { 0, y, 0 };
+			memcpy(t->c[2], ctr, sizeof(ctr));
+			memcpy(t->c[3], ctr, sizeof(ctr));
+			t->n[0] = 0;
+			t->n[1] = cap ? -1 : 1;
+			t->n[2] = 0;
+			t->ws = -1;
+		}
 	}
-	for (int cap = 0; cap < 2; cap++) {
-		float y = cap ? -H / 2 : H / 2;
-		struct face *f = &faces[nf++];
-		float c[4][3] = { { -a, y, -a }, { a, y, -a }, { -a, y, a }, { a, y, a } };
-		memcpy(f->c, c, sizeof(c));
-		f->n[0] = 0;
-		f->n[1] = cap ? -1 : 1;
-		f->n[2] = 0;
-		f->ws = -1;
-	}
+	(void)R;
 	for (int i = 0; i < nf; i++) {
 		float ctr[3] = { 0 }, vc[3];
 		for (int k = 0; k < 4; k++) {
@@ -818,7 +912,7 @@ static void draw_cube_body(struct wz_output *o, const mat4 proj, const mat4 view
 			draw_face_tex(o->ws_tex[f->ws], mvp, f->c, alpha, dim);
 		} else {
 			use_prog(&gl.wall, mvp);
-			const float (*c)[3] = palettes[4];
+			const float (*c)[3] = palettes[SPACE_PALETTE];
 			glUniform3fv(gl.wall.c1, 1, c[0]);
 			glUniform3fv(gl.wall.c2, 1, c[1]);
 			glUniform3fv(gl.wall.c3, 1, c[2]);
@@ -831,18 +925,22 @@ static void draw_cube_body(struct wz_output *o, const mat4 proj, const mat4 view
 
 static void render_cube(struct wz_output *o) {
 	struct wz_server *s = o->server;
-	float W = o->box.width, H = o->box.height;
+	float W = o->box.width, H = o->box.height, a, R;
+	prism_size(s->num_ws, W, &a, &R);
 	const float fovy = 45;
 	float d0 = (H / 2) / tanf(fovy * M_PI / 360);
 	double z = ease(s->cube_zoom);
-	float dist = W / 2 + d0 + z * W * 1.15f;
+	/* the front face exactly fills the screen at rest; zoom out far enough
+	 * to see the whole prism while it turns */
+	float dist = a + d0 + z * R * 1.63f;
 
 	mat4 flat_bg;
 	output_proj(flat_bg, o);
-	draw_wallpaper(flat_bg, 4, o->box.x, o->box.y, o->box.width, o->box.height, 1);
+	draw_wallpaper(flat_bg, SPACE_PALETTE, o->box.x, o->box.y, o->box.width,
+		o->box.height, 1);
 
 	mat4 proj, flip, view;
-	m_perspective(proj, fovy, W / H, 10, dist + 4 * W);
+	m_perspective(proj, fovy, W / H, 10, dist + 2 * R + 4 * W);
 	m_ident(flip);
 	flip[5] = -1; /* world y-up -> our y-down framebuffer */
 	m_mul(proj, flip, proj);
@@ -854,7 +952,7 @@ static void render_cube(struct wz_output *o) {
 	m_rot_y(view, -s->cube_angle);
 
 	/* reflection on an imaginary floor */
-	if (z > 0.01) {
+	if (z > 0.01 && s->cfg.fx.cube_reflection) {
 		mat4 refl;
 		memcpy(refl, view, sizeof(mat4));
 		float gap = H * 0.06f;
@@ -867,18 +965,21 @@ static void render_cube(struct wz_output *o) {
 
 /* ------------------------------------------------------------------ expo */
 
-#define EXPO_COLS 2
 #define EXPO_GAP_FRAC 0.06
+
+static int expo_cols(struct wz_server *s) {
+	return s->num_ws <= 4 ? 2 : s->num_ws <= 6 ? 3 : 4;
+}
 
 static void expo_transform(struct wz_server *s, struct wz_output *o, double *S,
 		double *Ox, double *Oy) {
 	double W = o->box.width, H = o->box.height;
 	double G = W * EXPO_GAP_FRAC, m = fmin(W, H) * 0.05;
-	int rows = (NUM_WS + EXPO_COLS - 1) / EXPO_COLS;
-	double ww = EXPO_COLS * W + (EXPO_COLS - 1) * G, wh = rows * H + (rows - 1) * G;
+	int cols = expo_cols(s), rows = (s->num_ws + cols - 1) / cols;
+	double ww = cols * W + (cols - 1) * G, wh = rows * H + (rows - 1) * G;
 	double S1 = fmin((W - 2 * m) / ww, (H - 2 * m) / wh);
 	double O1x = (W - S1 * ww) / 2, O1y = (H - S1 * wh) / 2;
-	double O0x = -(s->ws % EXPO_COLS) * (W + G), O0y = -(s->ws / EXPO_COLS) * (H + G);
+	double O0x = -(s->ws % cols) * (W + G), O0y = -(s->ws / cols) * (H + G);
 	double e = ease(s->expo_t);
 	*S = lerp(1, S1, e);
 	*Ox = lerp(O0x, O1x, e);
@@ -890,13 +991,14 @@ int expo_ws_at(struct wz_server *s, struct wz_output *o, double lx, double ly,
 	double S, Ox, Oy, W = o->box.width, H = o->box.height, G = W * EXPO_GAP_FRAC;
 	expo_transform(s, o, &S, &Ox, &Oy);
 	double px = (lx - o->box.x - Ox) / S, py = (ly - o->box.y - Oy) / S;
+	int cols = expo_cols(s);
 	int col = floor(px / (W + G)), row = floor(py / (H + G));
-	if (col < 0 || row < 0 || col >= EXPO_COLS) {
+	if (col < 0 || row < 0 || col >= cols) {
 		return -1;
 	}
 	double cx = px - col * (W + G), cy = py - row * (H + G);
-	int ws = row * EXPO_COLS + col;
-	if (ws >= NUM_WS || cx > W || cy > H) {
+	int ws = row * cols + col;
+	if (ws >= s->num_ws || cx > W || cy > H) {
 		return -1;
 	}
 	if (wx) {
@@ -912,11 +1014,12 @@ static void render_expo(struct wz_output *o) {
 	expo_transform(s, o, &S, &Ox, &Oy);
 	mat4 proj;
 	output_proj(proj, o);
-	draw_wallpaper(proj, 4, o->box.x, o->box.y, W, H, 1);
+	draw_wallpaper(proj, SPACE_PALETTE, o->box.x, o->box.y, W, H, 1);
 	double e = ease(s->expo_t);
-	for (int i = 0; i < NUM_WS; i++) {
-		double x = o->box.x + Ox + S * (i % EXPO_COLS) * (W + G);
-		double y = o->box.y + Oy + S * (i / EXPO_COLS) * (H + G);
+	int cols = expo_cols(s);
+	for (int i = 0; i < s->num_ws; i++) {
+		double x = o->box.x + Ox + S * (i % cols) * (W + G);
+		double y = o->box.y + Oy + S * (i / cols) * (H + G);
 		if (i == s->expo_hover && e > 0.5) {
 			draw_frame_rect(proj, x, y, W * S, H * S, 4, 0.35, 0.65, 1.0, e);
 		} else if (i == s->ws) {
@@ -1021,7 +1124,7 @@ bool effects_tick(struct wz_server *s, double dt) {
 			continue;
 		}
 		if (v->open_t < 1) {
-			v->open_t = fmin(1, v->open_t + dt * sp / 0.22);
+			v->open_t = s->cfg.fx.open_close ? fmin(1, v->open_t + dt * sp / 0.22) : 1;
 			busy = true;
 		}
 		busy |= wobbly_step(&v->wob, &s->cfg, dt, v->x, v->y, view_width(v),
@@ -1034,6 +1137,9 @@ bool effects_tick(struct wz_server *s, double dt) {
 		if (g->t >= 1) {
 			wl_list_remove(&g->link);
 			wlr_buffer_unlock(g->buffer);
+			if (g->deco_tex) {
+				wlr_texture_destroy(g->deco_tex);
+			}
 			free(g);
 		} else {
 			busy = true;
@@ -1123,6 +1229,7 @@ void render_output(struct wz_output *o) {
 		gamma = wlr_gamma_control_manager_v1_get_control(s->gamma, wo);
 		wlr_gamma_control_v1_apply(gamma, &state);
 	}
+	deco_prepare(s); /* textures can't be made inside the render pass */
 	struct wlr_render_pass *pass = wlr_output_begin_render_pass(wo, &state, NULL);
 	if (!pass) {
 		wlr_output_state_finish(&state);

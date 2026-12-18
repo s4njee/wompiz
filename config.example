@@ -1,4 +1,6 @@
 # wompiz configuration. Copy to ~/.config/wompiz/config and edit.
+# Saving the file applies it right away (or run `wompizctl reload`, or press
+# Super+Shift+R); only [autostart] waits for the next login.
 # Lines starting with # or ; are comments. Environment variables
 # (WOMPIZ_TERMINAL, WOMPIZ_ANIM_SPEED, ...) override these settings.
 
@@ -6,11 +8,20 @@
 # terminal = foot
 # launcher = fuzzel
 # animation_speed = 1.0
+# number of workspaces, i.e. faces of the cube: 3 to 8
+# workspaces = 4
 # 3-finger swipe turns the cube, 4-finger swipe up/down: expo/scale
 # gestures = yes
 # export WAYLAND_DISPLAY etc. to dbus/systemd for portals:
 # auto = only when started from a TTY/display manager
 # import_environment = auto
+
+[effects]
+# wobbly = yes
+# cube = yes              ; no: switch workspaces without the cube
+# cube_reflection = yes
+# open_close = yes        ; window open/close/minimize animations
+# shadows = yes
 
 [wobbly]
 # spring = 380
@@ -26,6 +37,66 @@
 # position = 0,0
 # adaptive_sync = no
 # enabled = yes
+
+[decorations]
+# Title bars drawn by wompiz. "server" asks apps to leave theirs out (apps
+# can still insist on their own); "client" asks them to draw their own.
+# X11 apps that don't draw their own always get one.
+# mode = server
+# font = Sans Bold 10
+# title_height = 30
+# border_width = 1
+# corner_radius = 8
+# active_color = #2e3b4e
+# inactive_color = #3a3a3c
+# active_text = #ffffff
+# inactive_text = #9a9a9a
+
+[wallpaper]
+# An image for every workspace, and/or one per workspace (image1..image8).
+# Workspaces without one keep the procedural aurora.
+# image = ~/Pictures/wall.jpg
+# image2 = ~/Pictures/other.png
+# mode = fill             ; fill, fit, stretch or center
+
+[keys]
+# KEYS = ACTION. Modifiers: Super, Shift, Ctrl, Alt, AltGr. Keys are xkb
+# names: Return, Tab, Left, F1, XF86AudioRaiseVolume, a, 1, ...
+# Actions: exec CMD, terminal, launcher, close, maximize, fullscreen,
+#   minimize, expo, scale, cycle-windows, workspace N|prev|next,
+#   move-to-workspace N|prev|next, zoom-in, zoom-out, reload, quit,
+#   none (removes a default binding).
+# These are the defaults:
+# Super+Return = terminal
+# Super+D = launcher
+# Super+Q = close
+# Super+Up = maximize
+# Super+F = fullscreen
+# Super+H = minimize
+# Super+E = expo
+# Super+Tab = scale
+# Super+W = scale
+# Alt+Tab = cycle-windows
+# Super+Left = workspace prev
+# Super+Right = workspace next
+# Super+Shift+Left = move-to-workspace prev
+# Super+Shift+Right = move-to-workspace next
+# Ctrl+Alt+Left = workspace prev
+# Ctrl+Alt+Right = workspace next
+# Ctrl+Alt+Shift+Left = move-to-workspace prev
+# Ctrl+Alt+Shift+Right = move-to-workspace next
+# Super+1 .. Super+8 = workspace 1 .. 8
+# Super+Shift+1 .. Super+Shift+8 = move-to-workspace 1 .. 8
+# Super+Shift+R = reload
+# Super+Shift+E = quit
+# Examples:
+# Super+L = exec swaylock -f
+# Print = exec grim ~/Pictures/screenshot.png
+# XF86AudioRaiseVolume = exec wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%+
+# Super+W = none
+# Always on, not configurable: Ctrl+Alt+F1..F12 (switch VT),
+# Ctrl+Alt+Backspace (quit), Escape (leave expo/scale), Super+Escape (take
+# shortcuts back from an app that inhibits them).
 
 [keyboard]
 # layout = us,de

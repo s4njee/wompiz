@@ -7,6 +7,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include <math.h>
 #include <stdlib.h>
+#include <string.h>
 #include <libinput.h>
 #include <xkbcommon/xkbcommon.h>
 #include <wlr/backend/libinput.h>
@@ -61,26 +62,69 @@ static void new_shortcuts_inhibitor(struct wl_listener *listener, void *data) {
 	wlr_keyboard_shortcuts_inhibitor_v1_activate(data);
 }
 
-/* Which keys wompiz keeps for itself. VT switching always works, even on a
- * lock screen, and Super+Escape gets the keyboard back from an app that
- * inhibits shortcuts (a VM or remote desktop). */
-static bool handle_binding(struct wz_server *s, xkb_keysym_t sym, uint32_t mods) {
-	if (sym >= XKB_KEY_XF86Switch_VT_1 && sym <= XKB_KEY_XF86Switch_VT_12) {
-		return wz_keybinding(s, sym, mods);
+static bool run_binding(struct wz_server *s, xkb_keysym_t sym, uint32_t mods) {
+	mods &= ~(WLR_MODIFIER_CAPS | WLR_MODIFIER_MOD2); /* Caps and Num Lock */
+	sym = xkb_keysym_to_lower(sym);
+	for (int i = 0; i < s->cfg.n_bindings; i++) {
+		struct wz_binding *b = &s->cfg.bindings[i];
+		if (b->sym == sym && b->mods == mods) {
+			wz_run_action(s, b); /* may reload the config: b is gone after */
+			return true;
+		}
+	}
+	return false;
+}
+
+/* Handles a key press if it is a compositor shortcut. VT switching always
+ * works, even on a lock screen, and Super+Escape gets the keyboard back
+ * from an app that inhibits shortcuts (a VM or remote desktop).
+ *
+ * Bindings are matched against the key's unshifted keysym with all
+ * modifiers ("Super+Shift+1" works on any layout), then against the keysym
+ * the modifiers produce, without the modifiers that produced it
+ * ("Super+exclam"). */
+static bool handle_binding(struct wz_server *s, struct wlr_keyboard *wk,
+		uint32_t keycode) {
+	struct xkb_state *st = wk->xkb_state;
+	uint32_t mods = wlr_keyboard_get_modifiers(wk);
+	const xkb_keysym_t *syms;
+	int n = xkb_state_key_get_syms(st, keycode, &syms);
+	for (int i = 0; i < n; i++) {
+		if (wz_fixed_key(s, syms[i], mods)) {
+			return true;
+		}
 	}
 	if (s->locked) {
 		return false;
 	}
-	if (sym == XKB_KEY_Escape && (mods & WLR_MODIFIER_LOGO) && focused_inhibitor(s)) {
-		s->shortcuts_inhibit_overridden = !s->shortcuts_inhibit_overridden;
-		wlr_log(WLR_INFO, "shortcuts %s for the focused window",
-			s->shortcuts_inhibit_overridden ? "taken back" : "handed back");
-		return true;
+	for (int i = 0; i < n; i++) {
+		if (syms[i] == XKB_KEY_Escape && (mods & WLR_MODIFIER_LOGO) &&
+				focused_inhibitor(s)) {
+			s->shortcuts_inhibit_overridden = !s->shortcuts_inhibit_overridden;
+			wlr_log(WLR_INFO, "shortcuts %s for the focused window",
+				s->shortcuts_inhibit_overridden ? "taken back" : "handed back");
+			return true;
+		}
 	}
 	if (input_shortcuts_inhibited(s)) {
 		return false;
 	}
-	return wz_keybinding(s, sym, mods);
+	const xkb_keysym_t *raw;
+	int nraw = xkb_keymap_key_get_syms_by_level(wk->keymap, keycode,
+		xkb_state_key_get_layout(st, keycode), 0, &raw);
+	for (int i = 0; i < nraw; i++) {
+		if (run_binding(s, raw[i], mods)) {
+			return true;
+		}
+	}
+	uint32_t consumed = xkb_state_key_get_consumed_mods2(st, keycode,
+		XKB_CONSUMED_MODE_XKB);
+	for (int i = 0; i < n; i++) {
+		if (run_binding(s, syms[i], mods & ~consumed)) {
+			return true;
+		}
+	}
+	return false;
 }
 
 /* ---------------------------------------------------------- keyboards */
@@ -99,13 +143,7 @@ static void keyboard_handle_key(struct wl_listener *listener, void *data) {
 
 	bool handled = false;
 	if (event->state == WL_KEYBOARD_KEY_STATE_PRESSED && kb->wlr_keyboard->xkb_state) {
-		uint32_t keycode = event->keycode + 8;
-		const xkb_keysym_t *syms;
-		int nsyms = xkb_state_key_get_syms(kb->wlr_keyboard->xkb_state, keycode, &syms);
-		uint32_t mods = wlr_keyboard_get_modifiers(kb->wlr_keyboard);
-		for (int i = 0; i < nsyms && !handled; i++) {
-			handled = handle_binding(s, syms[i], mods);
-		}
+		handled = handle_binding(s, kb->wlr_keyboard, event->keycode + 8);
 	}
 	if (!handled) {
 		wlr_seat_set_keyboard(s->seat, kb->wlr_keyboard);
@@ -125,15 +163,9 @@ static void keyboard_handle_destroy(struct wl_listener *listener, void *data) {
 	update_caps(s);
 }
 
-static void new_keyboard(struct wz_server *s, struct wlr_input_device *device,
-		bool is_virtual) {
-	struct wlr_keyboard *wk = wlr_keyboard_from_input_device(device);
-	struct wz_keyboard *kb = calloc(1, sizeof(*kb));
-	kb->server = s;
-	kb->wlr_keyboard = wk;
-
-	/* a virtual keyboard brings its own keymap */
-	if (!is_virtual) {
+/* Layout and repeat rate from the config. */
+static void configure_keyboard(struct wz_server *s, struct wlr_keyboard *wk) {
+	{
 		/* unset fields fall back to XKB_DEFAULT_* and then to "us" */
 		struct xkb_rule_names names = {
 			.rules = s->cfg.kb.rules, .model = s->cfg.kb.model,
@@ -152,6 +184,19 @@ static void new_keyboard(struct wz_server *s, struct wlr_input_device *device,
 		xkb_keymap_unref(keymap);
 		xkb_context_unref(ctx);
 		wlr_keyboard_set_repeat_info(wk, s->cfg.kb.repeat_rate, s->cfg.kb.repeat_delay);
+	}
+}
+
+static void new_keyboard(struct wz_server *s, struct wlr_input_device *device,
+		bool is_virtual) {
+	struct wlr_keyboard *wk = wlr_keyboard_from_input_device(device);
+	struct wz_keyboard *kb = calloc(1, sizeof(*kb));
+	kb->server = s;
+	kb->wlr_keyboard = wk;
+	kb->is_virtual = is_virtual;
+	/* a virtual keyboard brings its own keymap */
+	if (!is_virtual) {
+		configure_keyboard(s, wk);
 	}
 
 	kb->modifiers.notify = keyboard_handle_modifiers;
@@ -215,6 +260,57 @@ static void configure_libinput(struct wz_server *s, struct wlr_input_device *dev
 		device->name ? device->name : "");
 }
 
+struct wz_pointer {
+	struct wl_list link; /* server->pointers */
+	struct wlr_input_device *device;
+	struct wl_listener destroy;
+};
+
+static void pointer_destroy(struct wl_listener *listener, void *data) {
+	struct wz_pointer *p = wl_container_of(listener, p, destroy);
+	wl_list_remove(&p->link);
+	wl_list_remove(&p->destroy.link);
+	free(p);
+}
+
+static void new_pointer(struct wz_server *s, struct wlr_input_device *device) {
+	configure_libinput(s, device);
+	wlr_cursor_attach_input_device(s->cursor, device);
+	struct wz_pointer *p = calloc(1, sizeof(*p));
+	p->device = device;
+	p->destroy.notify = pointer_destroy;
+	wl_signal_add(&device->events.destroy, &p->destroy);
+	wl_list_insert(&s->pointers, &p->link);
+}
+
+static bool str_eq(const char *a, const char *b) {
+	return (!a && !b) || (a && b && !strcmp(a, b));
+}
+
+/* After a config reload: new layout and repeat rate, new touchpad and
+ * mouse settings. */
+void input_config_changed(struct wz_server *s, struct wz_config *old) {
+	bool kb_changed = !str_eq(old->kb.rules, s->cfg.kb.rules) ||
+		!str_eq(old->kb.model, s->cfg.kb.model) ||
+		!str_eq(old->kb.layout, s->cfg.kb.layout) ||
+		!str_eq(old->kb.variant, s->cfg.kb.variant) ||
+		!str_eq(old->kb.options, s->cfg.kb.options) ||
+		old->kb.repeat_rate != s->cfg.kb.repeat_rate ||
+		old->kb.repeat_delay != s->cfg.kb.repeat_delay;
+	if (kb_changed) {
+		struct wz_keyboard *kb;
+		wl_list_for_each(kb, &s->keyboards, link) {
+			if (!kb->is_virtual) {
+				configure_keyboard(s, kb->wlr_keyboard);
+			}
+		}
+	}
+	struct wz_pointer *p;
+	wl_list_for_each(p, &s->pointers, link) {
+		configure_libinput(s, p->device);
+	}
+}
+
 static void server_new_input(struct wl_listener *listener, void *data) {
 	struct wz_server *s = wl_container_of(listener, s, new_input);
 	struct wlr_input_device *device = data;
@@ -223,8 +319,7 @@ static void server_new_input(struct wl_listener *listener, void *data) {
 		new_keyboard(s, device, false);
 		break;
 	case WLR_INPUT_DEVICE_POINTER:
-		configure_libinput(s, device);
-		wlr_cursor_attach_input_device(s->cursor, device);
+		new_pointer(s, device);
 		break;
 	default:
 		break;
@@ -464,6 +559,7 @@ static void hold_end(struct wl_listener *listener, void *data) {
 
 void input_init(struct wz_server *s) {
 	wl_list_init(&s->keyboards);
+	wl_list_init(&s->pointers);
 	server_listen(s, &s->backend->events.new_input, &s->new_input, server_new_input);
 
 	struct wlr_virtual_keyboard_manager_v1 *vkbd =
