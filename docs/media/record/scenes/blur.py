@@ -1,0 +1,11 @@
+sh("effect blur on")
+gtk("photos", "Photos", 560, 440, 640, 120)
+gtk("music", "Music", 340, 470, 140, 150)
+term("btop", "top", 52, 16, 120, 400, opacity=0.38)
+with record("blur"):
+    wait(0.5)
+    glide(330, 414, 0.5)
+    drag([(560, 300), (760, 230)], 1.8)
+    wait(1.4)
+    sh("effect blur off"); wait(1.2)
+    sh("effect blur on"); wait(1.4)

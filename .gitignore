@@ -2,3 +2,5 @@ build*/
 *.png
 *.ppm
 __pycache__/
+!docs/media/*.png
+docs/media/record/out/

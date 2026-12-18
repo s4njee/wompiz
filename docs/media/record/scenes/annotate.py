@@ -1,0 +1,20 @@
+sh("effect annotate on"); sh("set annotate width 7")
+three()
+import math
+with record("annotate"):
+    wait(0.5)
+    cx, cy, r = 960, 230, 150
+    glide(cx + r, cy, 0.5)
+    hold("super", "alt")
+    drag([(cx + r * math.cos(a / 40 * 2.15 * math.pi), cy + r * 0.75 * math.sin(a / 40 * 2.15 * math.pi)) for a in range(1, 41)], 1.4)
+    glide(560, 560, 0.4)
+    drag([(790, 380)], 0.6)
+    glide(741, 387, 0.2)
+    drag([(790, 380), (771, 426)], 0.35)
+    glide(90, 530, 0.4)
+    drag([(260, 545), (420, 525)], 0.6)
+    wait(1.2)
+    glide(640, 650, 0.3)
+    press(0x111); release(0x111)
+    let_go()
+    wait(1.2)

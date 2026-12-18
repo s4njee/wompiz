@@ -324,8 +324,9 @@ so it runs only the unit tests, which do cover its config editing).
 - [ ] Arch/CachyOS `PKGBUILD` (AUR), and possibly a Fedora COPR spec.
 - [ ] Sample config with comments, and sample waybar and fuzzel configs
       that suit it.
-- [ ] Demo video and screenshots (`-D` mode already records nicely with
-      `wf-recorder`).
+- [x] Demo GIFs and screenshots in the README, recorded in a headless
+      wompiz by scripts in `docs/media/record/` (run them again when an
+      effect changes). A longer demo video is still to do.
 - [ ] Versioning, a changelog, and keeping up with wlroots releases (pin
       one wlroots minor per release).
 

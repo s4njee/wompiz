@@ -1,0 +1,10 @@
+sh("effect color_filter on")
+three()
+sh("activate Photos"); idle()
+with record("color-filter"):
+    wait(0.8)
+    sh("filter-window on"); wait(1.4)
+    sh("filter-window off"); sh("set color_filter filter grayscale"); sh("filter-screen on"); wait(1.4)
+    sh("set color_filter filter sepia"); wait(1.4)
+    sh("set color_filter filter negative"); wait(1.4)
+    sh("filter-screen off"); wait(0.8)

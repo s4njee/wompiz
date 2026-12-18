@@ -137,7 +137,7 @@ class Screenshot:
 
 
 class Wompiz:
-    def __init__(self, binary, runtime_dir, render_node, config=None):
+    def __init__(self, binary, runtime_dir, render_node, config=None, anim_speed="4"):
         self.runtime_dir = runtime_dir
         self.env = dict(os.environ)
         for var in ("WAYLAND_DISPLAY", "DISPLAY", "WAYLAND_SOCKET"):
@@ -148,7 +148,7 @@ class Wompiz:
             "WLR_HEADLESS_OUTPUTS": "1",
             "WLR_LIBINPUT_NO_DEVICES": "1",
             "WLR_RENDER_DRM_DEVICE": render_node,
-            "WOMPIZ_ANIM_SPEED": "4",
+            "WOMPIZ_ANIM_SPEED": anim_speed,
             "WOMPIZ_CONFIG": "",  # never read the user's config
             "XKB_DEFAULT_LAYOUT": "us",
             "ASAN_OPTIONS": "detect_leaks=0",

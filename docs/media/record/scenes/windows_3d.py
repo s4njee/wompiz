@@ -1,0 +1,12 @@
+four_workspaces()
+sh("set cube windows_3d yes"); sh("set cube lift 130"); sh("set cube zoom 0.9")
+with record("windows-3d"):
+    wait(0.4)
+    glide(950, 300, 0.3)
+    hold("ctrl", "alt"); press()
+    glide(640, 420, 1.6)
+    glide(470, 440, 1.2)
+    wait(0.8)
+    glide(760, 380, 1.2)
+    release(); let_go()
+    wait(1.8)
